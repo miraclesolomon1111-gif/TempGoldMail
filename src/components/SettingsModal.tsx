@@ -1675,6 +1675,71 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </p>
               </div>
 
+              {/* Use with Normal Gmail App (Android / iOS / Web) */}
+              <div className="p-4 bg-black/50 border border-amber-500/30 rounded-2xl space-y-3 text-xs">
+                <div className="flex items-center gap-2 text-amber-300 font-bold text-xs uppercase tracking-wider">
+                  <Smartphone className="w-4 h-4 text-amber-400 flex-shrink-0" />
+                  <span>Use with Gmail App (Android / iOS / Web)</span>
+                </div>
+
+                <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/20 text-zinc-200 leading-relaxed space-y-1.5">
+                  <p className="font-semibold text-amber-300">
+                    Why goldmailer.xyz on Port 143 (STARTTLS) fails in the Gmail app
+                  </p>
+                  <p className="text-zinc-300">
+                    This app is hosted on Vercel, which only handles web (HTTP/HTTPS) requests — it cannot accept direct IMAP/SMTP connections on ports 143, 993, 587, or 465. Entering <span className="font-mono text-white">goldmailer.xyz</span> in Gmail&apos;s Incoming Server screen will show <em>&ldquo;Couldn&apos;t open connection to server.&rdquo;</em>
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {/* Option A: Auto-Forward (Works on Vercel today) */}
+                  <div className="p-3 rounded-xl bg-emerald-500/5 border border-emerald-500/25 space-y-1.5">
+                    <div className="font-bold text-emerald-300 flex items-center gap-1.5">
+                      <CheckCircle2 className="w-3.5 h-3.5 flex-shrink-0" />
+                      <span>Option 1 (Works Now on Vercel): Auto-Forward to Gmail</span>
+                    </div>
+                    <ol className="list-decimal list-inside text-zinc-300 space-y-1 text-[11px] leading-relaxed">
+                      <li>Use the <strong>Forwarding Rules</strong> form right below to enter your normal <span className="font-mono text-white">@gmail.com</span> address.</li>
+                      <li>Verify the 6-digit code sent to your Gmail and turn Forwarding ON.</li>
+                      <li>All incoming <span className="font-mono text-white">@goldmailer.xyz</span> mail arrives directly in your normal Gmail app.</li>
+                    </ol>
+                  </div>
+
+                  {/* Option B: Dedicated Mail Host (For full IMAP/SMTP in Gmail app) */}
+                  <div className="p-3 rounded-xl bg-white/5 border border-white/10 space-y-2">
+                    <div className="font-bold text-white flex items-center gap-1.5">
+                      <Mail className="w-3.5 h-3.5 text-[#FF8C42] flex-shrink-0" />
+                      <span>Option 2: External Mail Host (Full IMAP/SMTP)</span>
+                    </div>
+                    <p className="text-[11px] text-zinc-400">
+                      To add this address directly inside the Gmail Android/iOS app, point your domain MX records to a mail host (Zoho, Purelymail, Migadu, Mailcow, or VPS) and enter their host with SSL/TLS:
+                    </p>
+                    <div className="space-y-1.5 text-[11px] font-mono">
+                      {[
+                        { label: 'IMAP (Incoming)', value: '993 (SSL/TLS)' },
+                        { label: 'SMTP (Outgoing)', value: '465 (SSL/TLS) or 587 (STARTTLS)' },
+                        { label: 'Username', value: activeEmail }
+                      ].map((row) => (
+                        <div key={row.label} className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-black/40 border border-white/5">
+                          <span className="text-zinc-400 font-sans text-[10px]">{row.label}</span>
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="text-zinc-100 truncate">{row.value}</span>
+                            <button
+                              type="button"
+                              onClick={() => navigator.clipboard?.writeText(row.value)}
+                              title={`Copy ${row.label}`}
+                              className="p-1 text-zinc-500 hover:text-white cursor-pointer flex-shrink-0"
+                            >
+                              <Copy className="w-3 h-3" />
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
               {/* Status Banner */}
               <div className={`p-3.5 rounded-2xl border text-xs flex items-center justify-between gap-3 ${
                 isForwardingEnabled && selectedForwardEmail

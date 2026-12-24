@@ -18,6 +18,7 @@ import {
   setDoc,
   getDoc,
   updateDoc,
+  deleteDoc,
   collection,
   query,
   where,
@@ -110,27 +111,259 @@ export function broadcastNewCall(call: StoredCall) {
 }
 
 export const serverFirebaseConfig = {
-  apiKey: "AIzaSyDRWzRgWbAjVI-mYXGnLDc9Ea9ST2IGyiw",
-  authDomain: "myassetpay-24c2d.firebaseapp.com",
-  projectId: "myassetpay-24c2d",
-  storageBucket: "myassetpay-24c2d.firebasestorage.app",
-  messagingSenderId: "914618622784",
-  appId: "1:914618622784:web:868b35828e4eb2419f50a5",
-  measurementId: "G-4YPZR6HX9Z"
+  apiKey: process.env.VITE_FIREBASE_API_KEY || process.env.FIREBASE_API_KEY || "AIzaSyDRWzRgWbAjVI-mYXGnLDc9Ea9ST2IGyiw",
+  authDomain: process.env.VITE_FIREBASE_AUTH_DOMAIN || process.env.FIREBASE_AUTH_DOMAIN || "myassetpay-24c2d.firebaseapp.com",
+  projectId: process.env.VITE_FIREBASE_PROJECT_ID || process.env.FIREBASE_PROJECT_ID || "myassetpay-24c2d",
+  storageBucket: process.env.VITE_FIREBASE_STORAGE_BUCKET || process.env.FIREBASE_STORAGE_BUCKET || "myassetpay-24c2d.firebasestorage.app",
+  messagingSenderId: process.env.VITE_FIREBASE_MESSAGING_SENDER_ID || process.env.FIREBASE_MESSAGING_SENDER_ID || "914618622784",
+  appId: process.env.VITE_FIREBASE_APP_ID || process.env.FIREBASE_APP_ID || "1:914618622784:web:868b35828e4eb2419f50a5",
+  measurementId: process.env.VITE_FIREBASE_MEASUREMENT_ID || process.env.FIREBASE_MEASUREMENT_ID || "G-4YPZR6HX9Z"
 };
 
 export const serverFbApp = getApps().length === 0 ? initializeApp(serverFirebaseConfig) : getApp();
 export const serverFirestore = getFirestore(serverFbApp);
 
+// Deterministic category classifier matching client-side logic
+export function classifyServerEmailCategory(email: Partial<StoredEmail>): 'primary' | 'promotions' | 'social' | 'updates' {
+  const existingFolder = (email.folder || '').toLowerCase();
+  if (existingFolder === 'promotions' || existingFolder === 'social' || existingFolder === 'updates') {
+    return existingFolder as 'promotions' | 'social' | 'updates';
+  }
+  const existingCat = (email.category || '').toLowerCase();
+  if (existingCat === 'promotions' || existingCat === 'social' || existingCat === 'updates') {
+    return existingCat as 'promotions' | 'social' | 'updates';
+  }
+  const from = (email.from_email || email.from || email.sender || '').toLowerCase();
+  const subject = (email.subject || '').toLowerCase();
+  const body = (email.body_text || email.body || '').slice(0, 1500).toLowerCase();
+  const text = `${from} ${subject}`;
+
+  if (
+    /@(facebookmail|facebook|instagram|twitter|x\.com|linkedin|tiktok|reddit|pinterest|discord|snapchat|youtube|medium|quora|slack|telegram|whatsapp)\./i.test(from) ||
+    /(friend request|started following|mentioned you|liked your|commented on|new follower|connection request|invited you to join)/i.test(text)
+  ) {
+    return 'social';
+  }
+  if (
+    /(unsubscribe|% off|flash sale|limited time|special offer|exclusive deal|promo code|coupon|discount|clearance|black friday|cyber monday|shop now|buy now|newsletter|weekly digest|free shipping)/i.test(`${text} ${body.slice(0, 600)}`) ||
+    /^(deals?|offers?|promo|marketing|newsletter|sales?|shop|store)@/i.test(from)
+  ) {
+    return 'promotions';
+  }
+  if (
+    /(verification code|one-time password|\botp\b|security alert|new sign-in|password reset|receipt|invoice|order confirmation|shipping confirmation|tracking number|statement|billing|payment received|account update|subscription|confirm your email)/i.test(text) ||
+    /^(noreply|no-reply|donotreply|notifications?|alerts?|billing|receipts?|orders?|security|verify|support|updates?)@/i.test(from)
+  ) {
+    return 'updates';
+  }
+  return 'primary';
+}
+
+// Fetch Firestore permanently deleted tombstones (prevents resurrection across Vercel cold starts)
+export async function serverFetchDeletedTombstones(): Promise<Set<string>> {
+  const result = new Set<string>();
+  try {
+    const snap = await getDocs(collection(serverFirestore, "deleted_emails"));
+    snap.forEach((d) => {
+      result.add(d.id);
+      const data = d.data();
+      if (data?.messageId) result.add(String(data.messageId));
+      deletedEmailIds.add(d.id);
+      if (data?.messageId) deletedEmailIds.add(String(data.messageId));
+    });
+  } catch (err) {
+    console.warn('[FIRESTORE] Tombstone read note:', err);
+  }
+  return result;
+}
+
+export async function serverUpdateEmailInFirestore(
+  emailId: string,
+  updates: Record<string, any>
+): Promise<boolean> {
+  if (!emailId) return false;
+  try {
+    const payload: Record<string, any> = {
+      ...updates,
+      updated_at: new Date().toISOString()
+    };
+    if (updates.is_read !== undefined) payload.read = Boolean(updates.is_read);
+    if (updates.is_starred !== undefined) payload.starred = Boolean(updates.is_starred);
+    await setDoc(doc(serverFirestore, "emails", emailId), payload, { merge: true });
+    return true;
+  } catch (err) {
+    console.warn(`[FIRESTORE] Update email ${emailId} note:`, err);
+    return false;
+  }
+}
+
+export async function serverDeleteEmailInFirestore(
+  emailId: string,
+  permanent: boolean,
+  messageId?: string
+): Promise<boolean> {
+  if (!emailId) return false;
+  try {
+    if (permanent) {
+      await setDoc(doc(serverFirestore, "deleted_emails", emailId), {
+        id: emailId,
+        ...(messageId ? { messageId } : {}),
+        deleted_at: new Date().toISOString()
+      }, { merge: true });
+      await deleteDoc(doc(serverFirestore, "emails", emailId));
+    } else {
+      await setDoc(doc(serverFirestore, "emails", emailId), {
+        folder: 'trash',
+        status: 'trash',
+        trashed_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()
+      }, { merge: true });
+    }
+    return true;
+  } catch (err) {
+    console.warn(`[FIRESTORE] Delete email ${emailId} note:`, err);
+    return false;
+  }
+}
+
+export async function serverRemoveDeletedTombstone(emailId: string, messageId?: string): Promise<void> {
+  try {
+    await deleteDoc(doc(serverFirestore, "deleted_emails", emailId));
+    if (messageId) {
+      await deleteDoc(doc(serverFirestore, "deleted_emails", messageId)).catch(() => {});
+    }
+  } catch {}
+}
+
+export async function serverSyncAccountToFirestore(user: StoredGoldUser): Promise<boolean> {
+  try {
+    const cleanEmail = (user.email || '').trim().toLowerCase();
+    if (!cleanEmail) return false;
+    const cleanUsername = (user.username || cleanEmail.split('@')[0] || '').trim().toLowerCase();
+    const docId = user.id || `usr_${cleanUsername}`;
+    const isAdmin = cleanEmail === 'miracle@goldmailer.xyz';
+
+    await setDoc(doc(serverFirestore, "users", docId), {
+      id: docId,
+      email: cleanEmail,
+      username: cleanUsername,
+      name: `${user.first_name || ''} ${user.last_name || ''}`.trim() || cleanUsername,
+      first_name: user.first_name || '',
+      last_name: user.last_name || '',
+      dob: user.dob || '',
+      gender: user.gender || 'Prefer not to say',
+      phone: user.phone || '',
+      recovery_phone: user.recovery_phone || user.phone || '',
+      backup_email: user.backup_email || user.recovery_email || '',
+      role: isAdmin ? 'admin' : 'user',
+      plan: user.plan || 'free',
+      plan_status: user.plan_status || 'active',
+      is_banned: Boolean(user.is_banned),
+      banned_at: user.banned_at || null,
+      ban_reason: user.ban_reason || null,
+      two_factor_enabled: Boolean(user.two_factor_enabled),
+      storage_used_bytes: user.storage_used_bytes || 0,
+      storage_limit_bytes: user.storage_limit_bytes || 15 * 1024 * 1024 * 1024,
+      forwarding_enabled: Boolean(user.forwarding_enabled),
+      forwarding_email: user.forwarding_email || '',
+      forwarding_action: user.forwarding_action || 'keep',
+      forwarding_addresses: user.forwarding_addresses || [],
+      forwarding: {
+        enabled: Boolean(user.forwarding_enabled),
+        forwardTo: user.forwarding_email || '',
+        keepCopy: (user.forwarding_action || 'keep') === 'keep'
+      },
+      created_at: user.created_at || new Date().toISOString(),
+      synced_at: new Date().toISOString()
+    }, { merge: true });
+    return true;
+  } catch (err) {
+    console.warn(`[FIRESTORE] Account sync note for ${user.email}:`, err);
+    return false;
+  }
+}
+
+export async function serverSyncAllUsersToFirestore(extraAccounts: any[] = []): Promise<{ synced: number; failed: number; total: number; emails: string[] }> {
+  const byEmail = new Map<string, StoredGoldUser>();
+  const addCandidate = (u: any) => {
+    if (!u || (!u.email && !u.username)) return;
+    const rawEmail = String(u.email || '').trim().toLowerCase();
+    const cleanEmail = rawEmail.includes('@') ? rawEmail : `${(u.username || rawEmail).trim().toLowerCase()}@goldmailer.xyz`;
+    const cleanUser = String(u.username || cleanEmail.split('@')[0] || '').trim().toLowerCase();
+    const existing = byEmail.get(cleanEmail);
+    if (!existing) {
+      byEmail.set(cleanEmail, {
+        ...u,
+        id: u.id || `usr_${cleanUser}`,
+        email: cleanEmail,
+        username: cleanUser,
+        password_hash: u.password_hash || '',
+        first_name: u.first_name || (u.name ? String(u.name).split(' ')[0] : cleanUser),
+        last_name: u.last_name || (u.name ? String(u.name).split(' ').slice(1).join(' ') : ''),
+        dob: u.dob || '',
+        gender: u.gender || 'Prefer not to say',
+        phone: u.phone || '',
+        two_factor_enabled: Boolean(u.two_factor_enabled),
+        backup_codes: Array.isArray(u.backup_codes) ? u.backup_codes : [],
+        role: cleanEmail === 'miracle@goldmailer.xyz' ? 'admin' : 'user',
+        created_at: u.created_at || new Date().toISOString(),
+        is_banned: Boolean(u.is_banned),
+        storage_used_bytes: u.storage_used_bytes || 0,
+        storage_limit_bytes: u.storage_limit_bytes || 15 * 1024 * 1024 * 1024
+      });
+    } else {
+      byEmail.set(cleanEmail, { ...existing, ...u, id: existing.id || u.id, email: cleanEmail, username: cleanUser });
+    }
+  };
+
+  for (const u of goldUsers) addCandidate(u);
+  for (const u of db.listAccounts()) addCandidate(u);
+  for (const u of extraAccounts) addCandidate(u);
+
+  let synced = 0;
+  let failed = 0;
+  const syncedEmails: string[] = [];
+
+  for (const user of byEmail.values()) {
+    const ok = await serverSyncAccountToFirestore(user);
+    if (ok) {
+      synced++;
+      syncedEmails.push(user.email);
+    } else {
+      failed++;
+    }
+  }
+
+  return { synced, failed, total: byEmail.size, emails: syncedEmails };
+}
+
 export async function persistEmailToFirestore(email: StoredEmail): Promise<void> {
   try {
-    const rawTo = (email.recipient || email.to_email || email.to || '').toLowerCase().trim();
+    if (!email || !email.id || email.status === 'deleted' || deletedEmailIds.has(email.id)) {
+      return;
+    }
+    const msgId = (email as any).messageId || email.raw?.messageId;
+    if (msgId && deletedEmailIds.has(String(msgId))) {
+      return;
+    }
+
+    // Check Firestore tombstone so deleted emails never resurrect on Vercel cold starts
+    try {
+      const tombSnap = await getDoc(doc(serverFirestore, "deleted_emails", email.id));
+      if (tombSnap.exists()) {
+        deletedEmailIds.add(email.id);
+        return;
+      }
+    } catch {}
+
+    const rawToField = email.recipient || email.to_email || email.to || '';
+    const rawTo = extractCleanAddress(rawToField) || String(rawToField).toLowerCase().trim();
     const cleanUsername = rawTo.replace(/@.*$/, '').trim();
-    let targetUid = '';
+    let targetUid = email.user_id || '';
     let targetForwarding: any = null;
     let targetUserData: any = null;
 
-    if (rawTo) {
+    if (!targetUid && rawTo) {
       try {
         const uQuery = query(collection(serverFirestore, "users"), where("email", "==", rawTo));
         const uSnap = await getDocs(uQuery);
@@ -161,22 +394,45 @@ export async function persistEmailToFirestore(email: StoredEmail): Promise<void>
     }
 
     if (!targetUid) {
-      if (rawTo.includes('miracle')) {
+      const localMatch = goldUsers.find(u => u.email.toLowerCase() === rawTo);
+      if (localMatch?.id) {
+        targetUid = localMatch.id;
+      } else if (rawTo.includes('miracle')) {
         targetUid = 'usr_miracle_01';
       } else {
         targetUid = 'usr_' + cleanUsername;
       }
     }
 
+    // Preserve existing trash/spam/read/starred state if document already exists
+    let existingDoc: any = null;
+    try {
+      const exSnap = await getDoc(doc(serverFirestore, "emails", email.id));
+      if (exSnap.exists()) {
+        existingDoc = exSnap.data();
+      }
+    } catch {}
+
+    const classifiedCategory = classifyServerEmailCategory(email);
+    const baseFolder = email.folder && email.folder !== 'primary' && email.folder !== 'inbox'
+      ? email.folder
+      : classifiedCategory;
+    const finalFolder = existingDoc?.folder === 'trash' || existingDoc?.folder === 'spam'
+      ? existingDoc.folder
+      : (existingDoc?.folder || baseFolder || 'primary');
+    const finalStatus = existingDoc?.status === 'trash' || existingDoc?.status === 'spam'
+      ? existingDoc.status
+      : (existingDoc?.status || email.status || (finalFolder === 'sent' ? 'sent' : finalFolder === 'drafts' ? 'draft' : 'inbox'));
+
     const emailDocData = {
       id: email.id,
-      userId: targetUid,
+      userId: existingDoc?.userId || targetUid,
       to: rawTo,
       recipient: rawTo,
       to_email: rawTo,
       from: email.from || email.sender || email.from_email || 'unknown@sender.com',
-      sender: email.from || email.sender || email.from_email || 'unknown@sender.com',
-      from_email: email.from || email.sender || email.from_email || 'unknown@sender.com',
+      sender: email.sender || email.from || email.from_email || 'unknown@sender.com',
+      from_email: email.from_email || extractCleanAddress(email.from || email.sender || '') || 'unknown@sender.com',
       sender_name: email.sender_name || (email.from ? email.from.split('@')[0] : 'Sender'),
       subject: email.subject || '(No Subject)',
       body: email.body || email.body_html || email.body_text || '',
@@ -185,23 +441,24 @@ export async function persistEmailToFirestore(email: StoredEmail): Promise<void>
       date: email.received_at || email.created_at || new Date().toISOString(),
       received_at: email.received_at || email.created_at || new Date().toISOString(),
       created_at: email.created_at || email.received_at || new Date().toISOString(),
-      read: Boolean(email.is_read || (email as any).read),
-      is_read: Boolean(email.is_read || (email as any).read),
-      starred: Boolean(email.is_starred || (email as any).starred),
-      is_starred: Boolean(email.is_starred || (email as any).starred),
-      folder: email.folder || 'primary',
-      category: email.category || 'primary',
-      status: email.status || 'inbox'
+      read: Boolean(existingDoc?.read ?? existingDoc?.is_read ?? email.is_read ?? (email as any).read),
+      is_read: Boolean(existingDoc?.is_read ?? existingDoc?.read ?? email.is_read ?? (email as any).read),
+      starred: Boolean(existingDoc?.starred ?? existingDoc?.is_starred ?? email.is_starred ?? (email as any).starred),
+      is_starred: Boolean(existingDoc?.is_starred ?? existingDoc?.starred ?? email.is_starred ?? (email as any).starred),
+      folder: finalFolder,
+      category: existingDoc?.category || classifiedCategory,
+      status: finalStatus,
+      ...(msgId ? { messageId: String(msgId) } : {})
     };
 
-    await setDoc(doc(serverFirestore, "emails", email.id), emailDocData);
-    console.log(`✅ [FIRESTORE PERSIST] Stored email ${email.id} into Firestore for user ${targetUid} (${rawTo})`);
+    await setDoc(doc(serverFirestore, "emails", email.id), emailDocData, { merge: true });
+    console.log(`✅ [FIRESTORE PERSIST] Stored email ${email.id} into Firestore for user ${emailDocData.userId} (${rawTo})`);
 
-    const isOutbound = email.folder === 'sent' || email.folder === 'drafts' || email.folder === 'scheduled' || email.status === 'sent';
+    const isOutbound = finalFolder === 'sent' || finalFolder === 'drafts' || finalFolder === 'scheduled' || finalStatus === 'sent';
     const forwardDest = (targetForwarding?.forwardTo || targetUserData?.forwarding_email || targetUserData?.forwardingAddress || '').toLowerCase().trim();
     const isForwardEnabled = Boolean(targetForwarding?.enabled || targetUserData?.forwarding_enabled || targetUserData?.isForwardingEnabled);
 
-    if (!isOutbound && isForwardEnabled && forwardDest) {
+    if (!existingDoc && !isOutbound && isForwardEnabled && forwardDest) {
       console.log(`🚀 [FIRESTORE AUTO-FORWARD] Target user has active forwarding to ${forwardDest}`);
       void forwardIncomingEmailIfNeeded({
         ...email,
@@ -849,9 +1106,10 @@ export const ensureDataLoaded = () => {
       if (loadedUsers.length > 0) {
         for (const rawU of loadedUsers) {
           const cleanUser = (rawU.username || (rawU.email || '').split('@')[0] || '').toLowerCase().trim();
+          const rawEmail = (rawU.email || '').toLowerCase().trim();
           const u: StoredGoldUser = {
             ...rawU,
-            email: cleanUser ? `${cleanUser}@goldmailer.xyz` : rawU.email
+            email: rawEmail.includes('@') ? rawEmail : (cleanUser ? `${cleanUser}@goldmailer.xyz` : '')
           };
           const idx = goldUsers.findIndex(gu => gu.id === u.id || (gu.email && u.email && gu.email.toLowerCase() === u.email.toLowerCase()));
           if (idx === -1) {
@@ -1157,54 +1415,7 @@ const seedAccounts = () => {
     });
   }
 
-  // Ensure default welcome emails exist
-  const accountsToGreet = [
-    { name: 'Miracle', email: miracleEmail },
-    { name: 'Doris', email: dorisEmail }
-  ];
-
-  for (const acc of accountsToGreet) {
-    const welcomeMsgId = 'msg_welcome_' + acc.name.toLowerCase();
-    if (deletedEmailIds.has(welcomeMsgId)) continue;
-    if (!goldEmails.some(e => e.id === welcomeMsgId || (e.recipient || '').toLowerCase().includes(acc.email.toLowerCase()))) {
-      goldEmails.push({
-        id: welcomeMsgId,
-        recipient: acc.email,
-        to_email: acc.email,
-        to: acc.email,
-        sender: 'GoldMailer Team <team@goldmailer.xyz>',
-        from_email: 'team@goldmailer.xyz',
-        from: 'team@goldmailer.xyz',
-        sender_name: 'GoldMailer Team',
-        subject: `Welcome to your permanent GoldMailer account, ${acc.name}! ✉️`,
-        body_html: `
-          <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; line-height: 1.6; color: #222; max-width: 600px; padding: 24px; border: 1px solid rgba(255,106,0,0.3); border-radius: 12px; background: #fff;">
-            <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 16px;">
-              <div style="width: 40px; height: 40px; border-radius: 10px; background: linear-gradient(135deg, #FF6A00, #FF8C42); display: flex; align-items: center; justify-content: center; color: white; font-weight: bold; font-size: 22px;">G</div>
-              <h2 style="color: #FF6A00; margin: 0; font-size: 20px;">Welcome to GoldMailer!</h2>
-            </div>
-            <p>Hello ${acc.name},</p>
-            <p>Your permanent email <strong>${acc.email}</strong> is configured and ready.</p>
-            <div style="background: rgba(255,106,0,0.08); padding: 14px; border-radius: 8px; margin: 16px 0; border-left: 4px solid #FF6A00;">
-              <p style="margin: 0;"><strong>Storage Quota:</strong> 15 GB Permanent Storage</p>
-              <p style="margin: 4px 0 0;"><strong>Security:</strong> Password Protected & 2FA Ready</p>
-              <p style="margin: 4px 0 0;"><strong>Multi-Account:</strong> Switch seamlessly between accounts</p>
-            </div>
-            <p style="color: #666; font-size: 13px;">GoldMailer Team · Fast, Secure Email for Everyone</p>
-          </div>
-        `,
-        body_text: `Welcome to GoldMailer!\n\nHello ${acc.name},\nYour permanent email ${acc.email} is ready with 15GB storage.\n\nGoldMailer Team`,
-        received_at: new Date(Date.now() - 3600000).toISOString(),
-        created_at: new Date(Date.now() - 3600000).toISOString(),
-        is_read: true,
-        is_starred: true,
-        folder: 'primary',
-        category: 'primary',
-        status: 'inbox'
-      });
-      void db.insertEmail(goldEmails[goldEmails.length - 1]);
-    }
-  }
+  // Do NOT inject hardcoded placeholder/welcome emails (prevents deleted emails from resurrecting)
 
   // Sync all accounts from db.listAccounts() into goldUsers
   for (const du of db.listAccounts()) {
@@ -1607,7 +1818,8 @@ app.post('/api/auth/sync-client-accounts', (req: Request, res: Response) => {
           recordActiveDeviceLogin(existing, req);
         } else {
           const { usernamePart, asGoldXyz } = normalizeUserIdentifier(rawUser || rawEmail);
-          const cleanEmail = asGoldXyz;
+          // Preserve external/Gmail email addresses instead of rewriting them to @goldmailer.xyz
+          const cleanEmail = rawEmail.includes('@') ? rawEmail : asGoldXyz;
           const cleanUser = usernamePart || cleanEmail.split('@')[0];
 
           // Secondary safety check before creating a new user
@@ -1757,47 +1969,10 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
       avatar_url: ''
     };
 
-    // Save to Database (Supabase + Persistent Disk)
+    // Save to Database (Firestore + Supabase + Persistent Disk) — clean inbox without hardcoded welcome emails
     await db.insertAccount(newUser);
     goldUsers.unshift(newUser);
-
-    // Welcome email in user's inbox
-    const welcomeEmail: StoredEmail = {
-      id: 'msg_welcome_' + newUser.id,
-      recipient: cleanEmail,
-      to_email: cleanEmail,
-      to: cleanEmail,
-      sender: 'GoldMailer Team <team@goldmailer.xyz>',
-      from_email: 'team@goldmailer.xyz',
-      from: 'team@goldmailer.xyz',
-      sender_name: 'GoldMailer Team',
-      subject: `Welcome to GoldMailer, ${firstName}! Your 15GB permanent mailbox is active 🚀`,
-      body_html: `
-        <div style="font-family: -apple-system, BlinkMacSystemFont, Roboto, sans-serif; line-height: 1.6; color: #222; max-width: 600px; padding: 24px; border: 1px solid rgba(255,106,0,0.3); border-radius: 12px; background: #fff;">
-          <h2 style="color: #FF6A00; margin-top: 0;">Welcome to GoldMailer!</h2>
-          <p>Hi ${firstName},</p>
-          <p>Your permanent email address <strong>${cleanEmail}</strong> has been secured in the database.</p>
-          <div style="background: rgba(255, 106, 0, 0.08); padding: 14px; border-radius: 8px; margin: 16px 0;">
-            <p style="margin: 0;"><strong>Quota:</strong> 15 GB High-Speed Permanent Storage</p>
-            <p style="margin: 4px 0 0;"><strong>Status:</strong> Active & Permanent</p>
-          </div>
-          <p>You can sign in to multiple GoldMailer accounts and switch between them anytime without losing your sessions.</p>
-          <p>Cheers,<br>The GoldMailer Team</p>
-        </div>
-      `,
-      body_text: `Welcome to GoldMailer, ${firstName}!\nYour permanent email ${cleanEmail} is ready with 15GB storage.\n\nGoldMailer Team`,
-      received_at: new Date().toISOString(),
-      created_at: new Date().toISOString(),
-      is_read: false,
-      is_starred: true,
-      folder: 'primary',
-      category: 'primary',
-      status: 'inbox'
-    };
-
-    await db.insertEmail(welcomeEmail);
-    goldEmails.unshift(welcomeEmail);
-
+    void serverSyncAccountToFirestore(newUser);
     saveData();
 
     const curIp = getRealIP(req);
@@ -2866,9 +3041,61 @@ app.get(['/api/emails', '/api/emails/:emailAddress'], async (req: Request, res: 
       });
     }
 
-    const matches = goldEmails.filter(e => {
+    // Sync tombstones & live emails from Firestore so Vercel cold starts never resurrect deleted emails
+    const tombstones = await serverFetchDeletedTombstones();
+    const combinedById = new Map<string, StoredEmail>();
+    for (const ge of goldEmails) {
+      if (ge && ge.id && ge.status !== 'deleted' && !tombstones.has(ge.id)) {
+        combinedById.set(ge.id, ge);
+      }
+    }
+    if (cleanTarget) {
+      try {
+        const fsSnap = await getDocs(
+          query(collection(serverFirestore, "emails"), where("to", "==", cleanTarget))
+        );
+        fsSnap.forEach((docSnap) => {
+          if (tombstones.has(docSnap.id)) return;
+          const d = docSnap.data();
+          if (d?.status === 'deleted') return;
+          combinedById.set(docSnap.id, {
+            id: docSnap.id,
+            messageId: d.messageId,
+            user_id: d.userId,
+            recipient: d.recipient || d.to || cleanTarget,
+            to_email: d.to_email || d.to || cleanTarget,
+            to: d.to || d.recipient || cleanTarget,
+            sender: d.sender || d.from || 'unknown@sender.com',
+            from_email: d.from_email || d.from || 'unknown@sender.com',
+            from: d.from || d.sender || 'unknown@sender.com',
+            sender_name: d.sender_name || '',
+            subject: d.subject || '(No Subject)',
+            body_html: d.body_html || d.body || '',
+            body_text: d.body_text || '',
+            html: d.body_html || d.body || '',
+            text: d.body_text || '',
+            body: d.body || d.body_html || d.body_text || '',
+            received_at: d.received_at || d.date || d.created_at || new Date().toISOString(),
+            created_at: d.created_at || d.date || new Date().toISOString(),
+            is_read: Boolean(d.is_read ?? d.read),
+            is_starred: Boolean(d.is_starred ?? d.starred),
+            folder: d.folder || 'primary',
+            category: d.category || classifyServerEmailCategory(d),
+            status: d.status || (d.folder === 'trash' ? 'trash' : d.folder === 'spam' ? 'spam' : d.folder === 'sent' ? 'sent' : 'inbox'),
+            trashed_at: d.trashed_at || undefined,
+            forwarded_from: d.forwarded_from,
+            forwarded_to: d.forwarded_to
+          });
+        });
+      } catch (fsErr) {
+        console.warn('[EMAILS] Firestore merge note:', fsErr);
+      }
+    }
+
+    const matches = Array.from(combinedById.values()).filter(e => {
       // NEVER show permanently deleted emails
-      if (e.status === 'deleted') return false;
+      const mMsgId = ((e as any).messageId || e.raw?.messageId || '').trim();
+      if (e.status === 'deleted' || tombstones.has(e.id) || (mMsgId && tombstones.has(mMsgId))) return false;
 
       const isToMe =
         emailMatchesTarget(e.recipient, cleanTarget) ||
@@ -2884,9 +3111,16 @@ app.get(['/api/emails', '/api/emails/:emailAddress'], async (req: Request, res: 
 
       if (!isToMe && !isFromMe) return false;
 
+      const effectiveFolder = (e.folder || 'primary').toLowerCase();
+      const effectiveStatus = (e.status || 'inbox').toLowerCase();
+      const effectiveCategory = (e.category || classifyServerEmailCategory(e)).toLowerCase();
+      const isTrashed = effectiveStatus === 'trash' || effectiveFolder === 'trash';
+      const isSpam = effectiveStatus === 'spam' || effectiveFolder === 'spam';
+      const isSent = effectiveStatus === 'sent' || effectiveFolder === 'sent';
+
       // Trash folder: ONLY show emails marked as trash!
       if (folder === 'trash') {
-        return e.status === 'trash' || e.folder === 'trash';
+        return isTrashed;
       }
 
       // If viewing 'all', return all non-deleted emails (including trash & sent) so client knows complete mailbox state
@@ -2895,7 +3129,17 @@ app.get(['/api/emails', '/api/emails/:emailAddress'], async (req: Request, res: 
       }
 
       // If viewing any other folder, HARD EXCLUDE trash!
-      if (e.status === 'trash' || e.folder === 'trash') {
+      if (isTrashed) {
+        return false;
+      }
+
+      // Spam folder
+      if (folder === 'spam') {
+        return isSpam;
+      }
+
+      // Exclude spam from all other folders
+      if (isSpam) {
         return false;
       }
 
@@ -2904,42 +3148,50 @@ app.get(['/api/emails', '/api/emails/:emailAddress'], async (req: Request, res: 
         return Boolean(e.is_starred);
       }
 
-      // Sent / Outbox / Scheduled folder
-      if (folder === 'sent' || folder === 'outbox' || folder === 'scheduled') {
-        return isFromMe && (e.folder === folder || e.folder === 'sent');
+      // Sent / Outbox / Scheduled folder (strictly separated)
+      if (folder === 'sent') {
+        return isFromMe && isSent;
+      }
+      if (folder === 'outbox' || folder === 'scheduled') {
+        return effectiveFolder === folder;
       }
 
-      // Spam folder
-      if (folder === 'spam') {
-        return isToMe && (e.folder === 'spam' || e.status === 'spam');
-      }
-
-      // All Mail / All Inboxes: Return all non-trash emails
+      // All Mail / All Inboxes: Return all non-trash, non-spam emails
       if (folder === 'all_mail' || folder === 'all_inboxes') {
         return true;
       }
 
-      // Primary / Inbox folder
+      // Primary / Inbox folder (STRICT: exclude sent, drafts, scheduled, outbox, promotions, social, updates)
       if (folder === 'primary' || folder === 'inbox') {
-        return isToMe && (e.status === 'inbox' || !e.status || e.folder === 'primary' || e.folder === 'inbox') && e.folder !== 'trash' && e.folder !== 'spam' && e.folder !== 'sent';
+        return (
+          isToMe &&
+          !isSent &&
+          effectiveFolder !== 'drafts' &&
+          effectiveFolder !== 'scheduled' &&
+          effectiveFolder !== 'outbox' &&
+          effectiveFolder !== 'promotions' &&
+          effectiveFolder !== 'social' &&
+          effectiveFolder !== 'updates' &&
+          effectiveCategory === 'primary'
+        );
       }
 
-      // Specific category or folder
-      if (isToMe && e.folder !== 'trash' && e.folder !== 'spam' && e.folder !== 'sent') {
-        return e.folder === folder || e.category === folder;
+      // Specific category tab (promotions, social, updates)
+      if (folder === 'promotions' || folder === 'social' || folder === 'updates') {
+        return isToMe && !isSent && (effectiveFolder === folder || effectiveCategory === folder);
       }
 
-      return false;
+      return isToMe && effectiveFolder === folder;
     });
 
     matches.sort((a, b) => new Date(b.received_at || b.created_at).getTime() - new Date(a.received_at || a.created_at).getTime());
 
-    // Deduplicate matches so client NEVER sees duplicate emails
+    // Deduplicate matches so client NEVER sees duplicate emails (respecting folder/trash separation)
     const uniqueMatches: StoredEmail[] = [];
 
     for (const m of matches) {
       if (!m || !m.id) continue;
-      if (deletedEmailIds.has(m.id) || m.status === 'deleted') continue;
+      if (tombstones.has(m.id) || deletedEmailIds.has(m.id) || m.status === 'deleted') continue;
 
       const mMsgId = ((m as any).messageId || m.raw?.messageId || '').trim().toLowerCase().replace(/^[<]+|[>]+$/g, '');
       const mFrom = (m.from_email || m.sender || m.from || '').trim().toLowerCase();
@@ -2947,9 +3199,15 @@ app.get(['/api/emails', '/api/emails/:emailAddress'], async (req: Request, res: 
       const mSub = (m.subject || '').trim().toLowerCase().replace(/^(re|fwd|fw):\s*/i, '');
       const mTime = new Date(m.received_at || m.created_at || 0).getTime();
       const mBodyLen = (m.body_text || m.text || m.body || '').replace(/<[^>]+>/g, '').trim().length;
+      const mIsSent = m.folder === 'sent' || m.status === 'sent';
+      const mIsTrash = m.folder === 'trash' || m.status === 'trash';
 
       const existingIdx = uniqueMatches.findIndex(ex => {
         if (ex.id === m.id) return true;
+
+        const exIsSent = ex.folder === 'sent' || ex.status === 'sent';
+        const exIsTrash = ex.folder === 'trash' || ex.status === 'trash';
+        if (mIsSent !== exIsSent || mIsTrash !== exIsTrash) return false;
 
         const exMsgId = ((ex as any).messageId || ex.raw?.messageId || '').trim().toLowerCase().replace(/^[<]+|[>]+$/g, '');
         if (mMsgId && exMsgId && mMsgId === exMsgId) return true;
@@ -3777,50 +4035,96 @@ app.post('/api/emails/simulate-inbound', async (req: Request, res: Response) => 
   }
 });
 
-// 4. Update Email Read/Star/Folder
+// 4. Update Email Read/Star/Folder/Category (Persists to Firestore + Disk + Supabase)
 app.patch('/api/emails/:id', async (req: Request, res: Response) => {
   ensureDataLoaded();
   const { id } = req.params;
-  const { is_read, is_starred, folder } = req.body;
+  const { is_read, is_starred, folder, category } = req.body;
   const email = goldEmails.find(e => e.id === id);
-  if (!email) {
-    return res.status(404).json({ error: 'Email not found' });
+
+  const fsUpdates: Record<string, any> = {};
+  if (is_read !== undefined) {
+    fsUpdates.is_read = Boolean(is_read);
+    fsUpdates.read = Boolean(is_read);
+    if (email) email.is_read = Boolean(is_read);
   }
-  if (is_read !== undefined) email.is_read = is_read;
-  if (is_starred !== undefined) email.is_starred = is_starred;
+  if (is_starred !== undefined) {
+    fsUpdates.is_starred = Boolean(is_starred);
+    fsUpdates.starred = Boolean(is_starred);
+    if (email) email.is_starred = Boolean(is_starred);
+  }
+  if (category !== undefined) {
+    fsUpdates.category = category;
+    if (email) email.category = category;
+  }
   if (folder !== undefined) {
-    email.folder = folder;
+    fsUpdates.folder = folder;
+    if (email) email.folder = folder;
     if (folder === 'trash') {
-      email.status = 'trash';
-      email.trashed_at = new Date().toISOString();
+      const nowIso = new Date().toISOString();
+      fsUpdates.status = 'trash';
+      fsUpdates.trashed_at = nowIso;
+      if (email) {
+        email.status = 'trash';
+        email.trashed_at = nowIso;
+      }
       await db.updateEmailStatus(id, 'trash', 'trash');
-      console.log(`✅ DB UPDATE email moved to trash via patch: ${id}`);
+    } else if (folder === 'spam') {
+      fsUpdates.status = 'spam';
+      fsUpdates.trashed_at = null;
+      if (email) {
+        email.status = 'spam';
+        email.trashed_at = undefined;
+      }
+      await db.updateEmailStatus(id, 'spam', 'spam');
+    } else if (folder === 'sent' || folder === 'outbox') {
+      fsUpdates.status = 'sent';
+      fsUpdates.trashed_at = null;
+      if (email) {
+        email.status = 'sent';
+        email.trashed_at = undefined;
+      }
+      await db.updateEmailStatus(id, 'sent', folder);
     } else {
-      email.status = 'inbox';
-      email.trashed_at = undefined;
+      fsUpdates.status = 'inbox';
+      fsUpdates.trashed_at = null;
       deletedEmailIds.delete(id);
-      if (email.raw?.messageId) deletedEmailIds.delete(email.raw.messageId);
+      if (email) {
+        email.status = 'inbox';
+        email.trashed_at = undefined;
+        if (email.raw?.messageId) deletedEmailIds.delete(email.raw.messageId);
+      }
       await db.updateEmailStatus(id, 'inbox', folder);
-      console.log(`✅ DB UPDATE email folder updated: ${id} -> ${folder}`);
+      await serverRemoveDeletedTombstone(id, email?.messageId || email?.raw?.messageId);
     }
   }
 
+  await serverUpdateEmailInFirestore(id, fsUpdates);
   saveData();
-  return res.json({ success: true, email });
+  return res.json({ success: true, email: email || { id, ...fsUpdates } });
 });
 
-// 5. Delete Email (Move to trash or permanent delete with DB persistence)
+// 5. Delete Email (Move to trash or permanent delete with Firestore tombstone + DB persistence)
 app.delete('/api/emails/:id', async (req: Request, res: Response) => {
   ensureDataLoaded();
   const { id } = req.params;
   const permanent = req.query.permanent === 'true';
   const email = goldEmails.find(e => e.id === id);
+
+  // If not in cold-start memory, still persist deletion/trash directly to Firestore!
   if (!email) {
-    deletedEmailIds.add(id);
-    db.deleteEmail(id);
-    await db.updateEmailStatus(id, 'deleted', 'trash');
+    if (permanent) {
+      deletedEmailIds.add(id);
+      db.deleteEmail(id);
+      await db.updateEmailStatus(id, 'deleted', 'trash');
+      await serverDeleteEmailInFirestore(id, true);
+      saveData();
+      return res.json({ success: true, permanent: true, status: 'deleted' });
+    }
+    await db.updateEmailStatus(id, 'trash', 'trash');
+    await serverDeleteEmailInFirestore(id, false);
     saveData();
-    return res.json({ success: true, already_deleted: true });
+    return res.json({ success: true, folder: 'trash', status: 'trash' });
   }
 
   const msgId = (email as any).messageId || email.raw?.messageId;
@@ -3834,7 +4138,8 @@ app.delete('/api/emails/:id', async (req: Request, res: Response) => {
     if (key) deletedEmailIds.add(key);
     db.deleteEmail(id);
     await db.updateEmailStatus(id, 'deleted', 'trash');
-    console.log(`✅ DB UPDATE email permanently deleted: ${id}`);
+    await serverDeleteEmailInFirestore(id, true, msgId);
+    console.log(`✅ DB + FIRESTORE permanently deleted: ${id}`);
     saveData();
     return res.json({ success: true, permanent: true, status: 'deleted' });
   } else {
@@ -3842,35 +4147,38 @@ app.delete('/api/emails/:id', async (req: Request, res: Response) => {
     email.status = 'trash';
     email.trashed_at = new Date().toISOString();
     await db.updateEmailStatus(id, 'trash', 'trash');
-    console.log(`✅ DB UPDATE email moved to trash: ${id} (trashed_at: ${email.trashed_at})`);
+    await serverDeleteEmailInFirestore(id, false, msgId);
+    console.log(`✅ DB + FIRESTORE moved to trash: ${id}`);
     saveData();
     return res.json({ success: true, folder: 'trash', status: 'trash' });
   }
 });
 
-// 5b. Restore Email from Trash to Inbox
+// 5b. Restore Email from Trash to Inbox (Firestore + DB persistence)
 app.post('/api/emails/:id/restore', async (req: Request, res: Response) => {
   ensureDataLoaded();
   const { id } = req.params;
   const email = goldEmails.find(e => e.id === id);
-  if (!email) {
-    return res.status(404).json({ error: 'Email not found' });
+  const msgId = email ? ((email as any).messageId || email.raw?.messageId) : undefined;
+
+  if (email) {
+    email.folder = 'primary';
+    email.status = 'inbox';
+    email.trashed_at = undefined;
   }
-  email.folder = 'primary';
-  email.status = 'inbox';
-  email.trashed_at = undefined;
   deletedEmailIds.delete(id);
-  if (email.raw?.messageId) deletedEmailIds.delete(email.raw.messageId);
-  if ((email as any).messageId) deletedEmailIds.delete((email as any).messageId);
+  if (msgId) deletedEmailIds.delete(msgId);
 
   await db.updateEmailStatus(id, 'inbox', 'primary');
-  console.log(`✅ DB UPDATE email restored to inbox: ${id}`);
+  await serverRemoveDeletedTombstone(id, msgId);
+  await serverUpdateEmailInFirestore(id, { folder: 'primary', status: 'inbox', trashed_at: null });
+  console.log(`✅ DB + FIRESTORE restored to inbox: ${id}`);
 
   saveData();
-  return res.json({ success: true, email, status: 'inbox' });
+  return res.json({ success: true, email: email || { id, folder: 'primary', status: 'inbox' }, status: 'inbox' });
 });
 
-// 5c. Empty Trash permanently for user
+// 5c. Empty Trash permanently for user (Firestore + DB persistence)
 app.all(['/api/emails/trash/empty', '/api/emails/empty-trash'], async (req: Request, res: Response) => {
   ensureDataLoaded();
   const targetEmail = (req.body?.email || req.query?.email || '').toString().toLowerCase().trim();
@@ -3879,33 +4187,49 @@ app.all(['/api/emails/trash/empty', '/api/emails/empty-trash'], async (req: Requ
     if (e.folder !== 'trash' && e.status !== 'trash') return false;
     if (!targetEmail) return true;
     return (
-      (e.recipient && e.recipient.toLowerCase().includes(targetEmail)) ||
-      (e.to_email && e.to_email.toLowerCase().includes(targetEmail)) ||
-      (e.sender && e.sender.toLowerCase().includes(targetEmail)) ||
-      (e.from_email && e.from_email.toLowerCase().includes(targetEmail))
+      emailMatchesTarget(e.recipient, targetEmail) ||
+      emailMatchesTarget(e.to_email, targetEmail) ||
+      emailMatchesTarget(e.sender, targetEmail) ||
+      emailMatchesTarget(e.from_email, targetEmail)
     );
   });
 
+  const deletedIdSet = new Set<string>();
   for (const em of toDelete) {
     em.status = 'deleted';
+    deletedIdSet.add(em.id);
     deletedEmailIds.add(em.id);
     const msgId = (em as any).messageId || em.raw?.messageId;
     if (msgId) deletedEmailIds.add(msgId);
-    const key = `${(em.from_email || em.sender || '').toLowerCase()}|${(em.to_email || em.recipient || '').toLowerCase()}|${(em.subject || '').trim().toLowerCase()}|${(em.received_at || em.created_at || '').slice(0, 16)}`;
-    if (key) deletedEmailIds.add(key);
     db.deleteEmail(em.id);
+    await serverDeleteEmailInFirestore(em.id, true, msgId);
   }
 
-  const deleteIds = new Set(toDelete.map(e => e.id));
-  goldEmails = goldEmails.filter(e => !deleteIds.has(e.id));
+  // Also purge any trashed emails belonging to this user directly in Firestore
+  if (targetEmail) {
+    try {
+      const fsTrashSnap = await getDocs(
+        query(collection(serverFirestore, "emails"), where("to", "==", targetEmail))
+      );
+      for (const docSnap of fsTrashSnap.docs) {
+        const d = docSnap.data();
+        if (d?.folder === 'trash' || d?.status === 'trash') {
+          deletedIdSet.add(docSnap.id);
+          deletedEmailIds.add(docSnap.id);
+          await serverDeleteEmailInFirestore(docSnap.id, true, d?.messageId);
+        }
+      }
+    } catch {}
+  }
 
-  await db.batchUpdateEmailStatus(Array.from(deleteIds), 'deleted');
-  console.log(`✅ DB EMPTY TRASH permanently marked ${toDelete.length} emails as deleted`);
+  goldEmails = goldEmails.filter(e => !deletedIdSet.has(e.id));
+  await db.batchUpdateEmailStatus(Array.from(deletedIdSet), 'deleted');
+  console.log(`✅ DB + FIRESTORE EMPTY TRASH permanently deleted ${deletedIdSet.size} emails`);
 
   saveData();
   return res.json({
     success: true,
-    deleted_count: toDelete.length,
+    deleted_count: deletedIdSet.size,
     remaining: goldEmails.length
   });
 });
@@ -3918,18 +4242,15 @@ app.post('/api/emails/batch-action', async (req: Request, res: Response) => {
     return res.status(400).json({ error: 'ids array required' });
   }
 
-  const idSet = new Set(ids);
+  const idSet = new Set<string>(ids);
   if (action === 'delete_permanent') {
     for (const id of ids) {
       deletedEmailIds.add(id);
       db.deleteEmail(id);
       const em = goldEmails.find(e => e.id === id);
-      if (em) {
-        const msgId = (em as any).messageId || em.raw?.messageId;
-        if (msgId) deletedEmailIds.add(msgId);
-        const key = `${(em.from_email || em.sender || '').toLowerCase()}|${(em.to_email || em.recipient || '').toLowerCase()}|${(em.subject || '').trim().toLowerCase()}|${(em.received_at || em.created_at || '').slice(0, 16)}`;
-        if (key) deletedEmailIds.add(key);
-      }
+      const msgId = em ? ((em as any).messageId || em.raw?.messageId) : undefined;
+      if (msgId) deletedEmailIds.add(msgId);
+      await serverDeleteEmailInFirestore(id, true, msgId);
     }
     goldEmails = goldEmails.filter(e => {
       if (idSet.has(e.id)) {
@@ -3939,17 +4260,17 @@ app.post('/api/emails/batch-action', async (req: Request, res: Response) => {
       return true;
     });
     await db.batchUpdateEmailStatus(ids, 'deleted');
-    console.log(`✅ DB BATCH delete_permanent for ${ids.length} emails`);
   } else if (action === 'trash') {
+    const nowIso = new Date().toISOString();
     for (const e of goldEmails) {
       if (idSet.has(e.id)) {
         e.folder = 'trash';
         e.status = 'trash';
-        e.trashed_at = new Date().toISOString();
+        e.trashed_at = nowIso;
       }
     }
+    await Promise.all(ids.map((id: string) => serverDeleteEmailInFirestore(id, false)));
     await db.batchUpdateEmailStatus(ids, 'trash');
-    console.log(`✅ DB BATCH trash for ${ids.length} emails`);
   } else if (action === 'restore') {
     for (const e of goldEmails) {
       if (idSet.has(e.id)) {
@@ -3960,16 +4281,21 @@ app.post('/api/emails/batch-action', async (req: Request, res: Response) => {
         if (e.raw?.messageId) deletedEmailIds.delete(e.raw.messageId);
       }
     }
+    await Promise.all(ids.map(async (id: string) => {
+      await serverRemoveDeletedTombstone(id);
+      await serverUpdateEmailInFirestore(id, { folder: 'primary', status: 'inbox', trashed_at: null });
+    }));
     await db.batchUpdateEmailStatus(ids, 'inbox');
-    console.log(`✅ DB BATCH restore for ${ids.length} emails`);
   } else if (action === 'mark_read') {
     for (const e of goldEmails) {
       if (idSet.has(e.id)) e.is_read = true;
     }
+    await Promise.all(ids.map((id: string) => serverUpdateEmailInFirestore(id, { is_read: true, read: true })));
   } else if (action === 'mark_unread') {
     for (const e of goldEmails) {
       if (idSet.has(e.id)) e.is_read = false;
     }
+    await Promise.all(ids.map((id: string) => serverUpdateEmailInFirestore(id, { is_read: false, read: false })));
   }
 
   saveData();
@@ -7026,8 +7352,91 @@ app.get('/api/admin/overview', requireAdmin, (_req: Request, res: Response) => {
     isTelnyxConfigured: telnyxCfg.isConfigured,
     isResendConfigured: Boolean(process.env.RESEND_API_KEY),
     isDatabaseConnected: true,
-    dbType: 'Supabase + Persistent Dual-File DB Engine'
+    dbType: 'Firebase Firestore (Primary) + Dual-File Cache'
   });
+});
+
+// 1b. Sync ALL existing accounts into Firebase Firestore users/{uid}
+app.post('/api/admin/sync-to-firebase', requireAdmin, async (req: Request, res: Response) => {
+  try {
+    ensureDataLoaded();
+    const extraAccounts = Array.isArray(req.body?.accounts) ? req.body.accounts : [];
+    const result = await serverSyncAllUsersToFirestore(extraAccounts);
+    return res.json({
+      success: true,
+      message: `Synced ${result.synced} of ${result.total} accounts to Firebase Firestore.`,
+      ...result
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message || 'Failed to sync accounts to Firebase' });
+  }
+});
+
+// 1c. Export existing accounts backup (no password hashes exposed)
+app.get('/api/admin/export-accounts', requireAdmin, (_req: Request, res: Response) => {
+  ensureDataLoaded();
+  const accounts = db.listAccounts().map(u => sanitizeUser(u));
+  return res.json({
+    exported_at: new Date().toISOString(),
+    count: accounts.length,
+    accounts
+  });
+});
+
+// 1d. Import existing accounts JSON and sync immediately to Firebase Firestore
+app.post('/api/admin/import-accounts', requireAdmin, async (req: Request, res: Response) => {
+  try {
+    ensureDataLoaded();
+    const list = Array.isArray(req.body?.accounts) ? req.body.accounts : [];
+    if (list.length === 0) {
+      return res.status(400).json({ error: 'Provide an accounts array to import.' });
+    }
+    let imported = 0;
+    for (const raw of list) {
+      if (!raw?.email) continue;
+      const cleanEmail = String(raw.email).trim().toLowerCase();
+      const cleanUser = String(raw.username || cleanEmail.split('@')[0]).trim().toLowerCase();
+      const accountObj: StoredGoldUser = {
+        id: raw.id || `usr_${crypto.createHash('md5').update(cleanEmail).digest('hex').slice(0, 12)}`,
+        email: cleanEmail,
+        username: cleanUser,
+        password_hash: raw.password_hash || bcrypt.hashSync(String(raw.password || crypto.randomBytes(12).toString('hex')), 10),
+        first_name: raw.first_name || raw.name?.split(' ')[0] || cleanUser,
+        last_name: raw.last_name || raw.name?.split(' ').slice(1).join(' ') || '',
+        dob: raw.dob || '',
+        gender: raw.gender || 'Prefer not to say',
+        phone: raw.phone || '',
+        recovery_phone: raw.recovery_phone || raw.phone || '',
+        backup_email: raw.backup_email || raw.recovery_email || '',
+        two_factor_enabled: Boolean(raw.two_factor_enabled),
+        backup_codes: Array.isArray(raw.backup_codes) ? raw.backup_codes : generateBackupCodes(),
+        role: cleanEmail === 'miracle@goldmailer.xyz' ? 'admin' : 'user',
+        plan: raw.plan || 'free',
+        created_at: raw.created_at || new Date().toISOString(),
+        is_banned: Boolean(raw.is_banned),
+        storage_used_bytes: Number(raw.storage_used_bytes || 0),
+        storage_limit_bytes: Number(raw.storage_limit_bytes || 15 * 1024 * 1024 * 1024),
+        forwarding_enabled: Boolean(raw.forwarding_enabled),
+        forwarding_email: raw.forwarding_email || '',
+        forwarding_action: raw.forwarding_action || 'keep',
+        forwarding_addresses: Array.isArray(raw.forwarding_addresses) ? raw.forwarding_addresses : []
+      };
+      db.upsertAccount(accountObj);
+      const idx = goldUsers.findIndex(u => u.email.toLowerCase() === cleanEmail);
+      if (idx === -1) goldUsers.push(accountObj);
+      else goldUsers[idx] = { ...goldUsers[idx], ...accountObj };
+      await serverSyncAccountToFirestore(accountObj);
+      imported++;
+    }
+    saveData();
+    return res.json({
+      success: true,
+      imported,
+      message: `Imported and synced ${imported} accounts to Firebase Firestore.`
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message || 'Failed to import accounts' });
+  }
 });
 
 // 2. User Management (CRUD)

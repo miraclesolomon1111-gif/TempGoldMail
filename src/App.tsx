@@ -39,7 +39,8 @@ import {
   onSnapshot,
   deleteEmailInFirestore,
   updateEmailInFirestore,
-  sendEmailToFirestore
+  classifyEmailCategory,
+  fetchDeletedEmailTombstones
 } from './lib/firebase.ts';
 
 import { GmailHeader } from './components/GmailHeader';
@@ -65,6 +66,36 @@ import {
   requestNotificationPermission,
   triggerPushNotification
 } from './lib/notifications';
+
+function extractCleanAddress(raw?: string): string {
+  if (!raw) return '';
+  const match = String(raw).match(/<([^>]+)>/);
+  return (match ? match[1] : String(raw)).trim().toLowerCase();
+}
+
+function getAllCleanAddresses(raw?: string): string[] {
+  if (!raw) return [];
+  return String(raw)
+    .split(/[,;]/)
+    .map(part => extractCleanAddress(part))
+    .filter(Boolean);
+}
+
+function isTrashedEmail(e: EmailMessage): boolean {
+  return e.folder === 'trash' || e.status === 'trash';
+}
+
+function isSpamEmail(e: EmailMessage): boolean {
+  return e.folder === 'spam' || e.status === 'spam';
+}
+
+function isSentEmail(e: EmailMessage): boolean {
+  return e.folder === 'sent' || e.status === 'sent';
+}
+
+function isScheduledOrOutboxEmail(e: EmailMessage): boolean {
+  return e.folder === 'scheduled' || e.folder === 'outbox' || e.status === 'scheduled' || e.status === 'outbox';
+}
 
 export function deduplicateEmailList(list: EmailMessage[]): EmailMessage[] {
   if (!Array.isArray(list)) return [];
@@ -246,6 +277,7 @@ export default function App() {
 
   // Mailbox State: initialize with cached emails so emails never flash or disappear on load
   const [currentFolder, setCurrentFolder] = useState<MailFolder | 'all_inboxes'>('primary');
+  const [folderFilter, setFolderFilter] = useState<'all' | 'unread' | 'starred'>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [allEmails, setAllEmails] = useState<EmailMessage[]>(() => {
     const initialEmail = getStoredActiveEmail() || getStoredUser()?.email;
@@ -253,6 +285,7 @@ export default function App() {
   });
   const [drafts, setDrafts] = useState<Draft[]>([]);
   const [isLoadingEmails, setIsLoadingEmails] = useState(false);
+  const deletedTombstonesRef = useRef<Set<string>>(new Set());
   const [isSyncing, setIsSyncing] = useState(false);
   const [isCopied, setIsCopied] = useState(false);
 
@@ -497,9 +530,25 @@ export default function App() {
     }
   }, [authUser, firebaseUser, authLoading]);
 
-  // Real-time Firestore Emails Subscription (Requirement 1)
-  // onSnapshot(query(collection(db, "emails"), where("userId", "==", uid)))
-  // Shows loading spinner while fetching, never empty inbox, emails stay permanently until deleted
+  // Load server/Firestore deletion tombstones so permanently deleted emails never resurrect across devices
+  useEffect(() => {
+    let active = true;
+    fetchDeletedEmailTombstones()
+      .then((remoteSet) => {
+        if (!active || remoteSet.size === 0) return;
+        const merged = new Set([...deletedTombstonesRef.current, ...remoteSet]);
+        deletedTombstonesRef.current = merged;
+        remoteSet.forEach(id => setDeletedEmailId(id));
+        setAllEmails((prev) => prev.filter(e => {
+          const msgId = ((e as any).messageId || e.raw?.messageId || '').trim().toLowerCase().replace(/^[<]+|[>]+$/g, '');
+          return !merged.has(e.id) && (!msgId || !merged.has(msgId));
+        }));
+      })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [firebaseUser?.uid, user?.id, activeEmail]);
+
+  // Real-time Firestore Emails Subscription (Single Source of Truth)
   useEffect(() => {
     const currentUid = firebaseUser?.uid || user?.id || (user as any)?.uid;
     if (!currentUid) {
@@ -518,12 +567,38 @@ export default function App() {
       emailsQuery,
       (snapshot) => {
         const list: EmailMessage[] = [];
+        const deletedIds = getDeletedEmailIds();
+        const remoteDeleted = deletedTombstonesRef.current;
+        const trashedIds = getTrashedEmailIds();
+
         snapshot.forEach((docSnap) => {
           const d = docSnap.data();
+          if (d.status === 'deleted' || d.folder === 'deleted') return;
           const dateStr = d.date || d.received_at || d.created_at || new Date().toISOString();
           const toEmail = d.to || d.recipient || activeEmail;
           const fromEmail = d.from || d.sender || 'unknown@goldmailer.xyz';
-          const senderName = d.sender_name || (fromEmail ? fromEmail.split('@')[0] : 'Sender');
+          const senderName = d.sender_name || (fromEmail ? extractCleanAddress(fromEmail).split('@')[0] : 'Sender');
+          const msgId = String(d.messageId || '').trim().toLowerCase().replace(/^[<]+|[>]+$/g, '');
+
+          if (deletedIds.has(docSnap.id) || remoteDeleted.has(docSnap.id)) return;
+          if (msgId && (deletedIds.has(msgId) || remoteDeleted.has(msgId))) return;
+
+          const rawFolder = (d.folder as MailFolder) || (d.status === 'trash' ? 'trash' : d.status === 'spam' ? 'spam' : d.status === 'sent' ? 'sent' : 'primary');
+          const rawStatus = d.status || (rawFolder === 'trash' ? 'trash' : rawFolder === 'spam' ? 'spam' : rawFolder === 'sent' ? 'sent' : 'inbox');
+          const isInboxLike = rawFolder !== 'trash' && rawFolder !== 'spam' && rawFolder !== 'sent' && rawFolder !== 'outbox' && rawFolder !== 'scheduled' && rawFolder !== 'drafts';
+          const resolvedCategory = d.category && d.category !== 'primary'
+            ? d.category
+            : (isInboxLike
+                ? classifyEmailCategory({
+                    from: fromEmail,
+                    subject: d.subject || '',
+                    body: d.body_text || d.body || d.body_html || ''
+                  })
+                : (d.category || 'primary'));
+
+          const isLocallyTrashed = trashedIds.has(docSnap.id) || (msgId ? trashedIds.has(msgId) : false);
+          const effectiveFolder: MailFolder = isLocallyTrashed ? 'trash' : (rawFolder === ('inbox' as any) ? resolvedCategory : rawFolder);
+          const effectiveStatus = isLocallyTrashed ? 'trash' : rawStatus;
 
           list.push({
             id: docSnap.id,
@@ -545,23 +620,18 @@ export default function App() {
             is_read: Boolean(d.read ?? d.is_read),
             starred: Boolean(d.starred ?? d.is_starred),
             is_starred: Boolean(d.starred ?? d.is_starred),
-            folder: (d.folder as MailFolder) || 'primary',
-            category: d.category || 'primary',
-            status: d.status || 'inbox',
+            folder: effectiveFolder,
+            category: resolvedCategory,
+            status: effectiveStatus,
             forwarded_from: d.forwarded_from,
-            forwarded_to: d.forwarded_to
+            forwarded_to: d.forwarded_to,
+            raw: msgId ? { messageId: d.messageId } : undefined
           });
         });
 
-        const deletedIds = getDeletedEmailIds();
-        const trashedIds = getTrashedEmailIds();
-        const cleaned: EmailMessage[] = list
-          .filter(e => !deletedIds.has(e.id))
-          .map(e => (trashedIds.has(e.id) ? ({ ...e, folder: 'trash' as MailFolder, status: 'trash' as const } as EmailMessage) : e));
-
-        cleaned.sort((a, b) => new Date(b.date || b.received_at || 0).getTime() - new Date(a.date || a.received_at || 0).getTime());
-        setAllEmails(cleaned);
-        setCachedEmails(activeEmail, cleaned);
+        list.sort((a, b) => new Date(b.date || b.received_at || 0).getTime() - new Date(a.date || a.received_at || 0).getTime());
+        setAllEmails(list);
+        setCachedEmails(activeEmail, list);
         setIsLoadingEmails(false);
       },
       (err) => {
@@ -573,7 +643,7 @@ export default function App() {
     return () => unsubscribe();
   }, [firebaseUser?.uid, user?.id, activeEmail]);
 
-  // Load emails and drafts for active email (both API & cache)
+  // Load emails and drafts for active email (API fallback & merge without resurrecting deleted emails)
   const loadMailData = useCallback(async (targetEmail?: string, silent = false) => {
     const emailToFetch = targetEmail || activeEmail;
     if (!emailToFetch) return;
@@ -584,31 +654,77 @@ export default function App() {
       ]);
       if (Array.isArray(emailList)) {
         const deletedIds = getDeletedEmailIds();
+        const remoteDeleted = deletedTombstonesRef.current;
         const trashedIds = getTrashedEmailIds();
-        const clean: EmailMessage[] = emailList
-          .filter(e => !deletedIds.has(e.id))
-          .filter(e => {
-            const r = (e.recipient || e.to_email || e.to || '').toLowerCase();
-            const s = (e.sender || e.from_email || e.from || '').toLowerCase();
-            const cleanTarget = emailToFetch.toLowerCase();
-            return r === cleanTarget || s === cleanTarget;
-          })
-          .map(e => (trashedIds.has(e.id) ? ({ ...e, folder: 'trash' as MailFolder, status: 'trash' as const } as EmailMessage) : e));
+        const cleanTarget = extractCleanAddress(emailToFetch);
 
-        if (clean.length > 0) {
-          setAllEmails((prev) => {
-            const map = new Map<string, EmailMessage>();
-            for (const item of clean) map.set(item.id, item);
-            for (const item of prev) {
-              if (!deletedIds.has(item.id) && !map.has(item.id)) {
-                map.set(item.id, item);
-              }
+        const clean: EmailMessage[] = emailList
+          .filter(e => {
+            if (!e || !e.id) return false;
+            if (e.status === 'deleted' || (e.folder as string) === 'deleted') return false;
+            const msgId = ((e as any).messageId || e.raw?.messageId || '').trim().toLowerCase().replace(/^[<]+|[>]+$/g, '');
+            if (deletedIds.has(e.id) || remoteDeleted.has(e.id)) return false;
+            if (msgId && (deletedIds.has(msgId) || remoteDeleted.has(msgId))) return false;
+            const recips = getAllCleanAddresses(e.recipient || e.to_email || e.to);
+            const sender = extractCleanAddress(e.sender || e.from_email || e.from);
+            return recips.includes(cleanTarget) || sender === cleanTarget;
+          })
+          .map(e => {
+            const msgId = ((e as any).messageId || e.raw?.messageId || '').trim().toLowerCase().replace(/^[<]+|[>]+$/g, '');
+            const isLocallyTrashed = trashedIds.has(e.id) || (msgId ? trashedIds.has(msgId) : false);
+            if (isLocallyTrashed || isTrashedEmail(e)) {
+              return { ...e, folder: 'trash' as MailFolder, status: 'trash' as const };
             }
-            const merged = Array.from(map.values());
-            setCachedEmails(emailToFetch, merged);
-            return merged;
+            const isInboxLike = !isSpamEmail(e) && !isSentEmail(e) && !isScheduledOrOutboxEmail(e) && e.folder !== 'drafts';
+            const category = e.category && e.category !== 'primary'
+              ? e.category
+              : (isInboxLike
+                  ? classifyEmailCategory({
+                      from: e.from_email || e.sender || '',
+                      subject: e.subject || '',
+                      body: e.body_text || e.body || e.body_html || ''
+                    })
+                  : (e.category || 'primary'));
+            const folder = isInboxLike && (e.folder === 'primary' || !e.folder || (e.folder as string) === 'inbox')
+              ? (category as MailFolder)
+              : e.folder;
+            return { ...e, category, folder };
           });
-        }
+
+        setAllEmails((prev) => {
+          const map = new Map<string, EmailMessage>();
+          // Keep existing non-deleted items first
+          for (const item of prev) {
+            const msgId = ((item as any).messageId || item.raw?.messageId || '').trim().toLowerCase().replace(/^[<]+|[>]+$/g, '');
+            if (!deletedIds.has(item.id) && !remoteDeleted.has(item.id) && (!msgId || (!deletedIds.has(msgId) && !remoteDeleted.has(msgId)))) {
+              map.set(item.id, item);
+            }
+          }
+          // Merge API results, honoring any local/remote trash or spam state
+          for (const item of clean) {
+            const existing = map.get(item.id);
+            if (existing) {
+              const preserveTrash = isTrashedEmail(existing) && !isTrashedEmail(item) && trashedIds.has(item.id);
+              map.set(item.id, {
+                ...existing,
+                ...item,
+                folder: preserveTrash ? 'trash' : (item.folder || existing.folder),
+                status: preserveTrash ? 'trash' : (item.status || existing.status),
+                is_read: Boolean(existing.is_read || item.is_read),
+                read: Boolean(existing.is_read || item.is_read),
+                is_starred: item.is_starred !== undefined ? Boolean(item.is_starred) : Boolean(existing.is_starred),
+                starred: item.is_starred !== undefined ? Boolean(item.is_starred) : Boolean(existing.is_starred)
+              });
+            } else {
+              map.set(item.id, item);
+            }
+          }
+          const merged = Array.from(map.values()).sort(
+            (a, b) => new Date(b.received_at || b.date || b.created_at || 0).getTime() - new Date(a.received_at || a.date || a.created_at || 0).getTime()
+          );
+          setCachedEmails(emailToFetch, merged);
+          return merged;
+        });
       }
       if (Array.isArray(draftList)) {
         setDrafts(draftList);
@@ -700,11 +816,11 @@ export default function App() {
     };
   }, [activeEmail]);
 
-  // Periodic automatic sync every 3 seconds for instant email updates
+  // Periodic background sync every 20 seconds (Firestore onSnapshot handles instant updates)
   useEffect(() => {
     const timer = setInterval(() => {
       loadMailData(activeEmail, true);
-    }, 3000);
+    }, 20000);
     return () => clearInterval(timer);
   }, [loadMailData, activeEmail]);
 
@@ -743,16 +859,21 @@ export default function App() {
     setTimeout(() => setIsCopied(false), 2000);
   };
 
-  // Star toggle
+  // Star toggle (syncs to Firestore + API)
   const handleToggleStar = async (emailId: string, currentStarred: boolean, e: React.MouseEvent) => {
     e.stopPropagation();
+    const nextStarred = !currentStarred;
     setAllEmails((prev) => {
-      const updated = prev.map((m) => (m.id === emailId ? { ...m, is_starred: !currentStarred } : m));
+      const updated = prev.map((m) => (m.id === emailId ? { ...m, is_starred: nextStarred, starred: nextStarred } : m));
       setCachedEmails(activeEmail, updated);
       return updated;
     });
+    setSelectedEmail((prev) => (prev && prev.id === emailId ? { ...prev, is_starred: nextStarred, starred: nextStarred } : prev));
     try {
-      await updateEmailStatus(emailId, { is_starred: !currentStarred });
+      await Promise.allSettled([
+        updateEmailInFirestore(emailId, { is_starred: nextStarred, starred: nextStarred }),
+        updateEmailStatus(emailId, { is_starred: nextStarred })
+      ]);
     } catch {}
   };
 
@@ -817,53 +938,87 @@ export default function App() {
     setIsComposeOpen(true);
   };
 
-  // Email Move to trash (instant optimistic update + permanent Firestore update)
+  // Email Move to trash (instant optimistic update + Firestore update)
   const handleMoveToTrash = async (id: string) => {
     setTrashedEmailId(id, true);
-    setAllEmails((prev) =>
-      prev.map((m) => (m.id === id ? { ...m, folder: 'trash' as MailFolder, status: 'trash' } : m))
-    );
+    setAllEmails((prev) => {
+      const updated = prev.map((m) => (m.id === id ? { ...m, folder: 'trash' as MailFolder, status: 'trash' as const } : m));
+      setCachedEmails(activeEmail, updated);
+      return updated;
+    });
     setSelectedEmail((prev) => (prev && prev.id === id ? { ...prev, folder: 'trash', status: 'trash' } : prev));
     try {
-      await deleteEmailInFirestore(id, false);
-      await updateEmailStatus(id, { folder: 'trash' }).catch(() => {});
+      await Promise.allSettled([
+        deleteEmailInFirestore(id, false),
+        updateEmailStatus(id, { folder: 'trash' })
+      ]);
     } catch {}
   };
 
   // Restore email from trash back to Inbox
   const handleRestoreEmail = async (id: string) => {
     setTrashedEmailId(id, false);
-    setAllEmails((prev) =>
-      prev.map((m) => (m.id === id ? { ...m, folder: 'primary' as MailFolder, status: 'inbox' } : m))
-    );
-    setSelectedEmail((prev) => (prev && prev.id === id ? { ...prev, folder: 'primary', status: 'inbox' } : prev));
+    const target = allEmails.find(m => m.id === id);
+    const restoredCategory = target
+      ? classifyEmailCategory({
+          from: target.from_email || target.sender || '',
+          subject: target.subject || '',
+          body: target.body_text || target.body || target.body_html || ''
+        })
+      : 'primary';
+    setAllEmails((prev) => {
+      const updated = prev.map((m) => (m.id === id ? { ...m, folder: restoredCategory as MailFolder, category: restoredCategory, status: 'inbox' as const } : m));
+      setCachedEmails(activeEmail, updated);
+      return updated;
+    });
+    setSelectedEmail((prev) => (prev && prev.id === id ? { ...prev, folder: restoredCategory as MailFolder, category: restoredCategory, status: 'inbox' } : prev));
     try {
-      await updateEmailInFirestore(id, { folder: 'primary' });
-      await restoreEmail(id).catch(() => {});
+      await Promise.allSettled([
+        updateEmailInFirestore(id, { folder: restoredCategory as MailFolder, category: restoredCategory, status: 'inbox' }),
+        restoreEmail(id)
+      ]);
     } catch {}
   };
 
   // Email Move to spam
   const handleMoveToSpam = async (id: string) => {
-    setAllEmails((prev) =>
-      prev.map((m) => (m.id === id ? { ...m, folder: 'spam' as MailFolder } : m))
-    );
+    setTrashedEmailId(id, false);
+    setAllEmails((prev) => {
+      const updated = prev.map((m) => (m.id === id ? { ...m, folder: 'spam' as MailFolder, status: 'spam' as const } : m));
+      setCachedEmails(activeEmail, updated);
+      return updated;
+    });
     setSelectedEmail(null);
     try {
-      await updateEmailInFirestore(id, { folder: 'spam' });
-      await updateEmailStatus(id, { folder: 'spam' }).catch(() => {});
+      await Promise.allSettled([
+        updateEmailInFirestore(id, { folder: 'spam', status: 'spam' }),
+        updateEmailStatus(id, { folder: 'spam' })
+      ]);
     } catch {}
   };
 
-  // Delete email permanently
+  // Delete email permanently (with tombstone so it never resurrects)
   const handleDeleteEmail = async (id: string) => {
+    const target = allEmails.find(m => m.id === id);
+    const messageId = ((target as any)?.messageId || target?.raw?.messageId || '').trim().toLowerCase().replace(/^[<]+|[>]+$/g, '');
     setDeletedEmailId(id);
+    deletedTombstonesRef.current.add(id);
+    if (messageId) {
+      setDeletedEmailId(messageId);
+      deletedTombstonesRef.current.add(messageId);
+    }
     setTrashedEmailId(id, false);
-    setAllEmails((prev) => prev.filter((m) => m.id !== id));
+    setAllEmails((prev) => {
+      const updated = prev.filter((m) => m.id !== id);
+      setCachedEmails(activeEmail, updated);
+      return updated;
+    });
     setSelectedEmail(null);
     try {
-      await deleteEmailInFirestore(id, true);
-      await deleteEmail(id, true).catch(() => {});
+      await Promise.allSettled([
+        deleteEmailInFirestore(id, true, messageId || undefined),
+        deleteEmail(id, true)
+      ]);
     } catch {}
   };
 
@@ -871,26 +1026,45 @@ export default function App() {
   const handleBatchMoveToTrash = async (ids: string[]) => {
     const idSet = new Set(ids);
     ids.forEach(id => setTrashedEmailId(id, true));
-    setAllEmails((prev) =>
-      prev.map((m) => (idSet.has(m.id) ? { ...m, folder: 'trash' as MailFolder, status: 'trash' } : m))
-    );
+    setAllEmails((prev) => {
+      const updated = prev.map((m) => (idSet.has(m.id) ? { ...m, folder: 'trash' as MailFolder, status: 'trash' as const } : m));
+      setCachedEmails(activeEmail, updated);
+      return updated;
+    });
     try {
-      await Promise.all(ids.map(id => deleteEmailInFirestore(id, false)));
-      await batchEmailAction(ids, 'trash').catch(() => {});
+      await Promise.allSettled([
+        ...ids.map(id => deleteEmailInFirestore(id, false)),
+        batchEmailAction(ids, 'trash')
+      ]);
     } catch {}
   };
 
   // Batch delete permanently
   const handleBatchDeletePermanently = async (ids: string[]) => {
     const idSet = new Set(ids);
+    const msgIdMap = new Map<string, string>();
     ids.forEach(id => {
+      const target = allEmails.find(m => m.id === id);
+      const messageId = ((target as any)?.messageId || target?.raw?.messageId || '').trim().toLowerCase().replace(/^[<]+|[>]+$/g, '');
       setDeletedEmailId(id);
+      deletedTombstonesRef.current.add(id);
+      if (messageId) {
+        setDeletedEmailId(messageId);
+        deletedTombstonesRef.current.add(messageId);
+        msgIdMap.set(id, messageId);
+      }
       setTrashedEmailId(id, false);
     });
-    setAllEmails((prev) => prev.filter((m) => !idSet.has(m.id)));
+    setAllEmails((prev) => {
+      const updated = prev.filter((m) => !idSet.has(m.id));
+      setCachedEmails(activeEmail, updated);
+      return updated;
+    });
     try {
-      await Promise.all(ids.map(id => deleteEmailInFirestore(id, true)));
-      await batchEmailAction(ids, 'delete_permanent').catch(() => {});
+      await Promise.allSettled([
+        ...ids.map(id => deleteEmailInFirestore(id, true, msgIdMap.get(id))),
+        batchEmailAction(ids, 'delete_permanent')
+      ]);
     } catch {}
   };
 
@@ -898,32 +1072,48 @@ export default function App() {
   const handleBatchRestore = async (ids: string[]) => {
     const idSet = new Set(ids);
     ids.forEach(id => setTrashedEmailId(id, false));
-    setAllEmails((prev) =>
-      prev.map((m) => (idSet.has(m.id) ? { ...m, folder: 'primary' as MailFolder, status: 'inbox' } : m))
-    );
+    setAllEmails((prev) => {
+      const updated = prev.map((m) => (idSet.has(m.id) ? { ...m, folder: 'primary' as MailFolder, category: 'primary' as const, status: 'inbox' as const } : m));
+      setCachedEmails(activeEmail, updated);
+      return updated;
+    });
     try {
-      await Promise.all(ids.map(id => updateEmailInFirestore(id, { folder: 'primary' })));
-      await batchEmailAction(ids, 'restore').catch(() => {});
+      await Promise.allSettled([
+        ...ids.map(id => updateEmailInFirestore(id, { folder: 'primary', category: 'primary', status: 'inbox' })),
+        batchEmailAction(ids, 'restore')
+      ]);
     } catch {}
   };
 
-  // Empty trash completely
+  // Empty trash completely (confirmed inline in EmailListView, no blocking window.confirm)
   const handleEmptyTrash = async () => {
-    const trashEmails = allEmails.filter((e) => e.folder === 'trash' || (e as any).status === 'trash');
+    const trashEmails = allEmails.filter((e) => isTrashedEmail(e));
     if (trashEmails.length === 0) return;
-    const confirmEmpty = window.confirm ? window.confirm('Empty Trash? All messages in Trash will be permanently deleted.') : true;
-    if (!confirmEmpty) return;
 
+    const trashIds = new Set(trashEmails.map(e => e.id));
     trashEmails.forEach(e => {
+      const messageId = ((e as any)?.messageId || e?.raw?.messageId || '').trim().toLowerCase().replace(/^[<]+|[>]+$/g, '');
       setDeletedEmailId(e.id);
+      deletedTombstonesRef.current.add(e.id);
+      if (messageId) {
+        setDeletedEmailId(messageId);
+        deletedTombstonesRef.current.add(messageId);
+      }
       setTrashedEmailId(e.id, false);
     });
-    setAllEmails((prev) =>
-      prev.filter((m) => m.folder !== 'trash' && (m as any).status !== 'trash')
-    );
+    setAllEmails((prev) => {
+      const updated = prev.filter((m) => !trashIds.has(m.id) && !isTrashedEmail(m));
+      setCachedEmails(activeEmail, updated);
+      return updated;
+    });
     try {
-      await Promise.all(trashEmails.map(e => deleteEmailInFirestore(e.id, true)));
-      await emptyTrash(activeEmail).catch(() => {});
+      await Promise.allSettled([
+        ...trashEmails.map(e => {
+          const messageId = ((e as any)?.messageId || e?.raw?.messageId || '').trim().toLowerCase().replace(/^[<]+|[>]+$/g, '');
+          return deleteEmailInFirestore(e.id, true, messageId || undefined);
+        }),
+        emptyTrash(activeEmail)
+      ]);
     } catch {}
   };
 
@@ -1019,107 +1209,141 @@ export default function App() {
     setViewMode('hero');
   };
 
-  // Filter emails for the currently selected folder (Consistent & Permanent)
+  // Helper to resolve inbox category cleanly for any non-trash/non-spam/non-sent message
+  const getEmailCategory = (e: EmailMessage): 'primary' | 'promotions' | 'social' | 'updates' => {
+    if (e.category === 'promotions' || e.folder === 'promotions') return 'promotions';
+    if (e.category === 'social' || e.folder === 'social') return 'social';
+    if (e.category === 'updates' || e.folder === 'updates') return 'updates';
+    return classifyEmailCategory({
+      from: e.from_email || e.sender || '',
+      subject: e.subject || '',
+      body: e.body_text || e.body || e.body_html || ''
+    });
+  };
+
+  // Filter emails for the currently selected folder (Strict isolation)
   const emailsForFolder = React.useMemo(() => {
     const filtered = allEmails.filter((e) => {
       const folder = currentFolder;
 
       // Trash: ONLY show emails marked as trash
       if (folder === 'trash') {
-        return e.folder === 'trash' || (e as any).status === 'trash';
+        return isTrashedEmail(e);
       }
 
-      // Exclude trash from all other folders!
-      if (e.folder === 'trash' || (e as any).status === 'trash') {
-        return false;
+      // Exclude trash from all other folders
+      if (isTrashedEmail(e)) return false;
+
+      // Spam: ONLY show spam emails in spam folder
+      if (folder === 'spam') {
+        return isSpamEmail(e);
       }
 
-      // All Inboxes / All Mail: show all non-trash emails
+      // Exclude spam from all other folders (including Primary, Starred, All Mail)
+      if (isSpamEmail(e)) return false;
+
+      // All Inboxes / All Mail: show all non-trash, non-spam emails
       if (folder === 'all_inboxes' || folder === 'all_mail') {
         return true;
       }
 
-      // Sent folder: show all sent emails
+      // Sent folder: strictly sent emails
       if (folder === 'sent') {
-        return e.folder === 'sent' || e.folder === 'outbox';
+        return isSentEmail(e);
       }
 
-      // Scheduled folder
-      if (folder === 'scheduled') {
-        return e.folder === 'scheduled';
+      // Scheduled / Outbox folder
+      if (folder === 'scheduled' || folder === 'outbox') {
+        return isScheduledOrOutboxEmail(e);
       }
 
-      // Starred folder
+      // Starred folder (excludes trash & spam)
       if (folder === 'starred') {
-        return Boolean(e.is_starred);
+        return Boolean(e.is_starred || e.starred);
       }
 
-      // Spam folder
-      if (folder === 'spam') {
-        return e.folder === 'spam' || (e as any).status === 'spam';
+      // Drafts folder handled separately by drafts state
+      if (folder === 'drafts') {
+        return false;
       }
 
-      // Primary folder
-      if (folder === 'primary') {
-        return (
-          (e.folder === 'primary' || !e.folder || (e.folder as string) === 'inbox') &&
-          (!e.category || e.category === 'primary') &&
-          e.folder !== 'sent'
-        );
+      // Exclude sent, scheduled, outbox, drafts from inbox category tabs
+      if (isSentEmail(e) || isScheduledOrOutboxEmail(e) || e.folder === 'drafts') {
+        return false;
       }
 
-      // Promotions, Social, Updates
-      if (folder === 'promotions') {
-        return (e.folder === 'promotions' || e.category === 'promotions') && e.folder !== 'sent';
-      }
-      if (folder === 'social') {
-        return (e.folder === 'social' || e.category === 'social') && e.folder !== 'sent';
-      }
-      if (folder === 'updates') {
-        return (e.folder === 'updates' || e.category === 'updates') && e.folder !== 'sent';
-      }
+      const cat = getEmailCategory(e);
+      if (folder === 'primary') return cat === 'primary';
+      if (folder === 'promotions') return cat === 'promotions';
+      if (folder === 'social') return cat === 'social';
+      if (folder === 'updates') return cat === 'updates';
 
-      return true;
+      return false;
     });
 
     return deduplicateEmailList(filtered);
   }, [allEmails, currentFolder]);
 
-  // Unread / count metrics for folders (computed reliably from all emails)
-  const unreadCounts = {
-    primary: allEmails.filter(
-      (e) =>
-        !e.is_read &&
-        (e.folder === 'primary' || !e.folder || (e.folder as string) === 'inbox') &&
-        (!e.category || e.category === 'primary')
-    ).length,
-    promotions: allEmails.filter(
-      (e) => !e.is_read && (e.folder === 'promotions' || e.category === 'promotions')
-    ).length,
-    social: allEmails.filter(
-      (e) => !e.is_read && (e.folder === 'social' || e.category === 'social')
-    ).length,
-    updates: allEmails.filter(
-      (e) => !e.is_read && (e.folder === 'updates' || e.category === 'updates')
-    ).length,
-    starred: allEmails.filter((e) => e.is_starred && e.folder !== 'trash').length,
-    sent: allEmails.filter((e) => e.folder === 'sent').length,
-    scheduled: allEmails.filter((e) => e.folder === 'scheduled' || e.folder === 'outbox').length,
-    drafts: drafts.length,
-    all_mail: allEmails.filter((e) => e.folder !== 'trash').length,
-    spam: allEmails.filter((e) => e.folder === 'spam').length,
-    trash: allEmails.filter((e) => e.folder === 'trash').length
-  };
+  // Unread / count metrics for folders (strictly excludes trash & spam)
+  const unreadCounts = React.useMemo(() => {
+    const counts = {
+      primary: 0,
+      promotions: 0,
+      social: 0,
+      updates: 0,
+      starred: 0,
+      sent: 0,
+      scheduled: 0,
+      drafts: drafts.length,
+      all_mail: 0,
+      spam: 0,
+      trash: 0
+    };
+    for (const e of allEmails) {
+      if (isTrashedEmail(e)) {
+        counts.trash++;
+        continue;
+      }
+      if (isSpamEmail(e)) {
+        counts.spam++;
+        continue;
+      }
+      counts.all_mail++;
+      if (e.is_starred || e.starred) counts.starred++;
+      if (isSentEmail(e)) {
+        counts.sent++;
+        continue;
+      }
+      if (isScheduledOrOutboxEmail(e)) {
+        counts.scheduled++;
+        continue;
+      }
+      if (e.folder === 'drafts') continue;
+      if (!e.is_read && !e.read) {
+        const cat = getEmailCategory(e);
+        counts[cat]++;
+      }
+    }
+    return counts;
+  }, [allEmails, drafts.length]);
 
-  // Filter emails by search query
+  // Filter emails by toolbar chip (all / unread / starred) and search query
   const filteredEmails = emailsForFolder.filter((e) => {
+    if (folderFilter === 'unread' && (e.is_read || e.read)) return false;
+    if (folderFilter === 'starred' && !e.is_starred && !e.starred) return false;
+
     if (!searchQuery.trim()) return true;
-    const q = searchQuery.toLowerCase();
+    const q = searchQuery.toLowerCase().trim();
+    const htmlPlain = (e.body_html || e.html || '').replace(/<[^>]+>/g, ' ');
     return (
       (e.subject && e.subject.toLowerCase().includes(q)) ||
       (e.sender && e.sender.toLowerCase().includes(q)) ||
+      (e.from_email && e.from_email.toLowerCase().includes(q)) ||
       (e.sender_name && e.sender_name.toLowerCase().includes(q)) ||
-      (e.body_text && e.body_text.toLowerCase().includes(q))
+      (e.recipient && e.recipient.toLowerCase().includes(q)) ||
+      (e.to_email && e.to_email.toLowerCase().includes(q)) ||
+      (e.body_text && e.body_text.toLowerCase().includes(q)) ||
+      (htmlPlain && htmlPlain.toLowerCase().includes(q))
     );
   });
 
@@ -1292,6 +1516,8 @@ export default function App() {
                     onBatchDeletePermanently={handleBatchDeletePermanently}
                     onBatchRestore={handleBatchRestore}
                     onEmptyTrash={handleEmptyTrash}
+                    folderFilter={folderFilter}
+                    onFolderFilterChange={setFolderFilter}
                   />
                 </main>
               )}
@@ -1398,7 +1624,10 @@ export default function App() {
             user={user}
             onOpenCompose={handleOpenCompose}
             onOpenSettings={() => setIsSettingsOpen(true)}
-            onOpenHelp={() => alert('For support, email us at team@goldmailer.xyz or visit goldmailer.xyz/help.')}
+            onOpenHelp={() => {
+              setSettingsInitialTab('forwarding');
+              setIsSettingsOpen(true);
+            }}
             onOpenAdmin={isMiracleAdmin ? () => setIsAdminOpen(true) : undefined}
             onOpenHeroPage={(section) => {
               setViewMode('hero');

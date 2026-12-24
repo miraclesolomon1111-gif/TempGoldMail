@@ -47,6 +47,8 @@ interface EmailListViewProps {
   onBatchDeletePermanently?: (ids: string[]) => void;
   onBatchRestore?: (ids: string[]) => void;
   onEmptyTrash?: () => void;
+  folderFilter?: 'all' | 'unread' | 'starred';
+  onFolderFilterChange?: (filter: 'all' | 'unread' | 'starred') => void;
 }
 
 export const EmailListView: React.FC<EmailListViewProps> = ({
@@ -73,9 +75,17 @@ export const EmailListView: React.FC<EmailListViewProps> = ({
   onBatchMoveToTrash,
   onBatchDeletePermanently,
   onBatchRestore,
-  onEmptyTrash
+  onEmptyTrash,
+  folderFilter = 'all',
+  onFolderFilterChange
 }) => {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [confirmingEmptyTrash, setConfirmingEmptyTrash] = useState(false);
+
+  React.useEffect(() => {
+    setSelectedIds(new Set());
+    setConfirmingEmptyTrash(false);
+  }, [currentFolder]);
 
   // Format Gmail-style time
   const formatGmailTime = (isoString?: string) => {
@@ -262,15 +272,67 @@ export const EmailListView: React.FC<EmailListViewProps> = ({
         }`}>
           <span>Messages in Trash will stay here until deleted permanently.</span>
           {emails.length > 0 && onEmptyTrash && (
-            <button
-              type="button"
-              onClick={onEmptyTrash}
-              className="text-xs font-bold text-red-400 hover:text-red-300 hover:underline cursor-pointer flex items-center gap-1.5"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-              Empty Trash now
-            </button>
+            confirmingEmptyTrash ? (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmingEmptyTrash(false);
+                    onEmptyTrash();
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-500 text-white text-xs font-bold cursor-pointer flex items-center gap-1"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Confirm delete all ({emails.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmingEmptyTrash(false)}
+                  className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-zinc-300 text-xs font-semibold cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmingEmptyTrash(true)}
+                className="text-xs font-bold text-red-400 hover:text-red-300 hover:underline cursor-pointer flex items-center gap-1.5"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Empty Trash now
+              </button>
+            )
           )}
+        </div>
+      )}
+
+      {/* Filter chips (All / Unread / Starred) */}
+      {!isDraftFolder && onFolderFilterChange && (
+        <div className={`px-3 sm:px-5 py-1.5 flex items-center gap-1.5 border-b text-[11px] ${
+          darkMode ? 'border-white/5 bg-[#131418]' : 'border-zinc-200/80 bg-zinc-50/80'
+        }`}>
+          <span className="text-zinc-500 font-semibold mr-1">Filter:</span>
+          {(['all', 'unread', 'starred'] as const).map((chip) => {
+            const active = folderFilter === chip;
+            const label = chip === 'all' ? 'All' : chip === 'unread' ? 'Unread' : 'Starred';
+            return (
+              <button
+                key={chip}
+                type="button"
+                onClick={() => onFolderFilterChange(chip)}
+                className={`px-2.5 py-0.5 rounded-full font-semibold transition-colors cursor-pointer ${
+                  active
+                    ? 'bg-[#FF6A00] text-white'
+                    : darkMode
+                      ? 'bg-white/5 text-zinc-400 hover:text-white hover:bg-white/10'
+                      : 'bg-white border border-zinc-200 text-zinc-600 hover:text-zinc-900'
+                }`}
+              >
+                {label}
+              </button>
+            );
+          })}
         </div>
       )}
 
@@ -506,7 +568,7 @@ export const EmailListView: React.FC<EmailListViewProps> = ({
 
                   {/* Quick Action Buttons (Restore / Delete) & Timestamp */}
                   <div className="flex items-center gap-1.5 flex-shrink-0 ml-2">
-                    {currentFolder === 'trash' ? (
+                    {currentFolder === 'trash' || e.folder === 'trash' || e.status === 'trash' ? (
                       <div className="flex items-center gap-1">
                         <button
                           type="button"

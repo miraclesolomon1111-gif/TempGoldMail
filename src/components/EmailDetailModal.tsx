@@ -54,9 +54,11 @@ export const EmailDetailModal: React.FC<EmailDetailModalProps> = ({
   const [inlineReplyBody, setInlineReplyBody] = useState('');
   const [isSendingInline, setIsSendingInline] = useState(false);
   const [inlineSentSuccess, setInlineSentSuccess] = useState(false);
+  const [inlineReplyError, setInlineReplyError] = useState<string | null>(null);
 
   if (!email) return null;
 
+  const isInTrash = email.folder === 'trash' || email.status === 'trash';
   const senderInitial = (email.sender_name || email.sender || 'S').charAt(0).toUpperCase();
 
   const htmlContent =
@@ -117,7 +119,7 @@ export const EmailDetailModal: React.FC<EmailDetailModalProps> = ({
         </button>
 
         <div className="flex items-center gap-1.5 text-zinc-400">
-          {email.folder === 'trash' ? (
+          {isInTrash ? (
             <>
               <button
                 onClick={() => onRestore && onRestore(email.id)}
@@ -167,7 +169,7 @@ export const EmailDetailModal: React.FC<EmailDetailModalProps> = ({
       {/* Main Reading View */}
       <div className="flex-1 overflow-y-auto px-4 sm:px-8 py-6 max-w-4xl mx-auto w-full space-y-6">
         {/* Trash Notice Banner */}
-        {email.folder === 'trash' && (
+        {isInTrash && (
           <div className={`p-3.5 rounded-xl border flex flex-wrap items-center justify-between gap-3 text-xs ${
             darkMode ? 'bg-zinc-900 border-zinc-700/80 text-zinc-300' : 'bg-orange-50/80 border-orange-200 text-zinc-800'
           }`}>
@@ -342,6 +344,12 @@ export const EmailDetailModal: React.FC<EmailDetailModalProps> = ({
                 className="w-full bg-[#141519] border border-white/10 rounded-xl p-3 text-xs text-white placeholder-zinc-500 outline-none resize-none focus:border-[#FF6A00]/50"
               />
 
+              {inlineReplyError && (
+                <div className="p-2.5 bg-red-500/10 border border-red-500/30 text-red-400 text-xs rounded-xl">
+                  {inlineReplyError}
+                </div>
+              )}
+
               {inlineSentSuccess ? (
                 <div className="p-2.5 bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 text-xs rounded-xl flex items-center gap-2">
                   <Check className="w-4 h-4" />
@@ -355,6 +363,7 @@ export const EmailDetailModal: React.FC<EmailDetailModalProps> = ({
                       disabled={isSendingInline || !inlineReplyBody.trim()}
                       onClick={async () => {
                         setIsSendingInline(true);
+                        setInlineReplyError(null);
                         try {
                           await sendEmail({
                             to: email.from_email || email.sender,
@@ -369,7 +378,7 @@ export const EmailDetailModal: React.FC<EmailDetailModalProps> = ({
                             setInlineReplyBody('');
                           }, 1500);
                         } catch (err: any) {
-                          alert(err.message || 'Failed to dispatch reply');
+                          setInlineReplyError(err.message || 'Failed to dispatch reply');
                         } finally {
                           setIsSendingInline(false);
                         }
@@ -381,7 +390,10 @@ export const EmailDetailModal: React.FC<EmailDetailModalProps> = ({
                     </button>
                     <button
                       type="button"
-                      onClick={() => setIsInlineReplying(false)}
+                      onClick={() => {
+                        setIsInlineReplying(false);
+                        setInlineReplyError(null);
+                      }}
                       className="px-3 py-2 text-zinc-400 hover:text-white text-xs cursor-pointer"
                     >
                       Discard

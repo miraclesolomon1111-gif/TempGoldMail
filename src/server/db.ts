@@ -393,7 +393,8 @@ class GoldDatabase {
       if (rawUsers.length > 0) {
         this.users = rawUsers.map((u: any) => {
           const cleanUser = (u.username || (u.email || '').split('@')[0] || '').toLowerCase().trim();
-          const fixedEmail = cleanUser ? `${cleanUser}@goldmailer.xyz` : (u.email || '');
+          const rawEmail = (u.email || '').toLowerCase().trim();
+          const fixedEmail = rawEmail.includes('@') ? rawEmail : (cleanUser ? `${cleanUser}@goldmailer.xyz` : '');
           return {
             ...u,
             email: fixedEmail,
@@ -1173,6 +1174,9 @@ class GoldDatabase {
     const initialLen = this.emails.length;
     this.emails = this.emails.filter(e => e.id !== id);
     this.saveToDiskSync();
+    if (this.supabase) {
+      Promise.resolve(this.supabase.from('goldmailer_emails').delete().eq('id', id)).catch(() => {});
+    }
     return this.emails.length < initialLen;
   }
 
@@ -1188,6 +1192,11 @@ class GoldDatabase {
       if (email?.raw?.messageId) this.deletedEmailIds.add(email.raw.messageId);
       this.emails = this.emails.filter(e => e.id !== id);
       this.saveToDiskSync();
+      if (this.supabase) {
+        try {
+          await this.supabase.from('goldmailer_emails').delete().eq('id', id);
+        } catch {}
+      }
       console.log(`✅ DB UPDATE email permanently deleted and purged from DB: ${id}`);
       return email || null;
     }
@@ -1269,22 +1278,42 @@ class GoldDatabase {
 
   public getEmailsForUser(targetEmail: string, folder?: string): StoredEmail[] {
     const cleanTarget = targetEmail.trim().toLowerCase();
-    const cleanUserPart = cleanTarget.replace(/@.*$/, '');
+    const extractAddrs = (val: any): string[] => {
+      if (!val) return [];
+      const str = Array.isArray(val) ? val.join(',') : String(val);
+      return str
+        .split(/[,;]+/)
+        .map(part => {
+          const m = part.match(/<([^>]+)>/) || part.match(/([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/);
+          return (m ? m[1] : part).trim().toLowerCase();
+        })
+        .filter(Boolean);
+    };
 
     return this.emails.filter(e => {
-      // Must match recipient or sender
-      const to = (e.recipient || e.to_email || e.to || '').toLowerCase();
-      const from = (e.sender || e.from_email || e.from || '').toLowerCase();
+      // Exact clean address match (prevents admin@ matching admin2@ or team matching steam@)
+      const toAddrs = [
+        ...extractAddrs(e.recipient),
+        ...extractAddrs(e.to_email),
+        ...extractAddrs(e.to),
+        ...extractAddrs(e.cc),
+        ...extractAddrs(e.bcc)
+      ];
+      const fromAddrs = [
+        ...extractAddrs(e.sender),
+        ...extractAddrs(e.from_email),
+        ...extractAddrs(e.from)
+      ];
 
-      const isTo = to.includes(cleanTarget) || to.includes(cleanUserPart);
-      const isFrom = from.includes(cleanTarget) || from.includes(cleanUserPart);
+      const isTo = toAddrs.includes(cleanTarget);
+      const isFrom = fromAddrs.includes(cleanTarget);
 
       if (!isTo && !isFrom) return false;
 
       // HARD FILTER: Status check
-      if (e.status === 'deleted') return false;
+      if (e.status === 'deleted' || this.deletedEmailIds.has(e.id)) return false;
 
-      // Trash folder: ONLY show status === 'trash'
+      // Trash folder: ONLY show status === 'trash' or folder === 'trash'
       if (folder === 'trash') {
         return e.status === 'trash' || e.folder === 'trash';
       }
@@ -1294,24 +1323,51 @@ class GoldDatabase {
         return false;
       }
 
+      if (folder === 'spam') {
+        return e.status === 'spam' || e.folder === 'spam';
+      }
+
+      // Exclude spam from all other folders
+      if (e.status === 'spam' || e.folder === 'spam') {
+        return false;
+      }
+
       if (folder === 'sent') {
         return isFrom && (e.status === 'sent' || e.folder === 'sent');
+      }
+
+      if (folder === 'scheduled' || folder === 'outbox') {
+        return e.folder === folder;
       }
 
       if (folder === 'starred') {
         return Boolean(e.is_starred);
       }
 
-      if (folder === 'spam') {
-        return e.status === 'spam' || e.folder === 'spam';
-      }
-
       if (folder === 'all_mail' || folder === 'all' || folder === 'all_inboxes') {
         return true;
       }
 
-      // Primary / inbox view
-      return e.status === 'inbox' || !e.status || e.folder === 'primary';
+      if (folder === 'promotions' || folder === 'social' || folder === 'updates') {
+        return isTo && e.folder !== 'sent' && (e.folder === folder || e.category === folder);
+      }
+
+      // Primary / inbox view (strictly exclude sent, drafts, scheduled, promotions, social, updates)
+      const effectiveFolder = (e.folder || 'primary').toLowerCase();
+      const effectiveCategory = (e.category || 'primary').toLowerCase();
+      return (
+        isTo &&
+        effectiveFolder !== 'sent' &&
+        effectiveFolder !== 'drafts' &&
+        effectiveFolder !== 'scheduled' &&
+        effectiveFolder !== 'outbox' &&
+        effectiveFolder !== 'promotions' &&
+        effectiveFolder !== 'social' &&
+        effectiveFolder !== 'updates' &&
+        effectiveCategory !== 'promotions' &&
+        effectiveCategory !== 'social' &&
+        effectiveCategory !== 'updates'
+      );
     });
   }
 

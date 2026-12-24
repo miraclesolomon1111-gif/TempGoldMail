@@ -114,9 +114,12 @@ export function normalizeEmail(raw: any): EmailMessage {
     raw: raw.raw || raw,
     received_at,
     created_at: received_at,
-    is_read: Boolean(raw.is_read),
-    is_starred: Boolean(raw.is_starred),
-    folder: raw.folder || 'primary',
+    is_read: Boolean(raw.is_read ?? raw.read),
+    read: Boolean(raw.is_read ?? raw.read),
+    is_starred: Boolean(raw.is_starred ?? raw.starred),
+    starred: Boolean(raw.is_starred ?? raw.starred),
+    folder: raw.status === 'trash' ? 'trash' : (raw.status === 'spam' ? 'spam' : (raw.folder || 'primary')),
+    status: raw.status || (raw.folder === 'trash' ? 'trash' : raw.folder === 'spam' ? 'spam' : raw.folder === 'sent' ? 'sent' : 'inbox'),
     category: raw.category || 'primary',
     scheduled_for: raw.scheduled_for,
     avatar_color: raw.avatar_color,
@@ -173,7 +176,7 @@ export function getCachedEmails(email: string): EmailMessage[] {
         return parsed
           .filter(e => !deletedIds.has(e.id))
           .map(normalizeEmail)
-          .map(e => (trashedIds.has(e.id) ? { ...e, folder: 'trash' as MailFolder } : e));
+          .map(e => (trashedIds.has(e.id) ? { ...e, folder: 'trash' as MailFolder, status: 'trash' as const } : e));
       }
     }
   } catch {}
@@ -189,7 +192,7 @@ export function setCachedEmails(email: string, emails: EmailMessage[]): void {
       .filter(e => !deletedIds.has(e.id))
       .slice(0, 25)
       .map(e => {
-        const item = trashedIds.has(e.id) ? { ...e, folder: 'trash' as MailFolder } : { ...e };
+        const item = trashedIds.has(e.id) ? { ...e, folder: 'trash' as MailFolder, status: 'trash' as const } : { ...e };
         if (item.body_html && item.body_html.length > 5000) {
           item.body_html = item.body_html.slice(0, 5000);
         }
@@ -1113,26 +1116,18 @@ export async function fetchEmails(emailAddress: string, folder: string = 'all'):
     if (Array.isArray(list)) {
       const normalized = list
         .map(normalizeEmail)
-        .filter(em => !deletedIds.has(em.id))
-        .map(em => (trashedIds.has(em.id) ? { ...em, folder: 'trash' as MailFolder } : em));
+        .filter(em => {
+          if (!em || !em.id) return false;
+          if (em.status === 'deleted' || (em.folder as string) === 'deleted') return false;
+          const msgId = ((em as any).messageId || em.raw?.messageId || '').trim().toLowerCase().replace(/^[<]+|[>]+$/g, '');
+          return !deletedIds.has(em.id) && (!msgId || !deletedIds.has(msgId));
+        })
+        .map(em => (trashedIds.has(em.id) ? { ...em, folder: 'trash' as MailFolder, status: 'trash' as const } : em));
 
       if (folder === 'all' || folder === 'all_mail' || folder === 'all_inboxes') {
-        const existingCached = getCachedEmails(emailAddress).filter(em => !deletedIds.has(em.id));
-        const mergedMap = new Map<string, EmailMessage>();
-        for (const em of existingCached) {
-          mergedMap.set(em.id, em);
-        }
-        for (const em of normalized) {
-          // If the email was trashed in client, never let server sync demote it to primary
-          if (trashedIds.has(em.id)) {
-            em.folder = 'trash';
-          }
-          mergedMap.set(em.id, em);
-        }
-        const merged = Array.from(mergedMap.values()).filter(em => !deletedIds.has(em.id));
-        merged.sort((a, b) => new Date(b.received_at || b.created_at || 0).getTime() - new Date(a.received_at || a.created_at || 0).getTime());
-        setCachedEmails(emailAddress, merged);
-        return merged;
+        normalized.sort((a, b) => new Date(b.received_at || b.created_at || 0).getTime() - new Date(a.received_at || a.created_at || 0).getTime());
+        setCachedEmails(emailAddress, normalized);
+        return normalized;
       }
       return normalized;
     }
@@ -1652,6 +1647,56 @@ export async function restoreAdminBackup(jsonString: string): Promise<any> {
     body: JSON.stringify({ jsonString })
   });
   return await safeJsonParse(res);
+}
+
+// 18b. Firebase Account Sync / Export / Import
+export async function syncAccountsToFirebase(extraAccounts?: any[]): Promise<{
+  success: boolean;
+  message: string;
+  synced?: number;
+  total?: number;
+  failed?: number;
+}> {
+  const payload = Array.isArray(extraAccounts) && extraAccounts.length > 0
+    ? extraAccounts
+    : getStoredAccounts();
+  const res = await fetch('/api/admin/sync-to-firebase', {
+    method: 'POST',
+    headers: getHeaders(),
+    body: JSON.stringify({ accounts: payload })
+  });
+  const data = await safeJsonParse(res);
+  if (!res.ok) throw new Error(data.error || 'Failed to sync accounts to Firebase');
+  return data;
+}
+
+export async function exportAccountsBackup(): Promise<{
+  exported_at: string;
+  count: number;
+  accounts: any[];
+}> {
+  const res = await fetch('/api/admin/export-accounts', {
+    headers: getHeaders()
+  });
+  const data = await safeJsonParse(res);
+  if (!res.ok) throw new Error(data.error || 'Failed to export accounts');
+  return data;
+}
+
+export async function importAccountsBackup(accounts: any[]): Promise<{
+  success: boolean;
+  message?: string;
+  imported?: number;
+  synced?: number;
+}> {
+  const res = await fetch('/api/admin/import-accounts', {
+    method: 'POST',
+    headers: getHeaders(),
+    body: JSON.stringify({ accounts })
+  });
+  const data = await safeJsonParse(res);
+  if (!res.ok) throw new Error(data.error || 'Failed to import accounts');
+  return data;
 }
 
 // 19. API Keys

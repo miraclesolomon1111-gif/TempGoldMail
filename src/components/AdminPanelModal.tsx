@@ -43,7 +43,8 @@ import {
   UserPlus,
   Menu,
   Copy,
-  Check
+  Check,
+  Upload
 } from 'lucide-react';
 import {
   fetchAdminOverview,
@@ -90,7 +91,10 @@ import {
   testAdminTelnyxConnection,
   provisionAdminNumber,
   fetchSmsInbox,
-  deleteSms
+  deleteSms,
+  syncAccountsToFirebase,
+  exportAccountsBackup,
+  importAccountsBackup
 } from '../lib/api';
 import {
   UserProfile,
@@ -168,6 +172,10 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({ isOpen, onClos
   const [newUserForm, setNewUserForm] = useState({ firstName: '', lastName: '', username: '', password: '', role: 'user', plan: 'free' });
   const [banReasonModal, setBanReasonModal] = useState<{ open: boolean; user: UserProfile | null; reason: string }>({ open: false, user: null, reason: '' });
   const [selectedTicket, setSelectedTicket] = useState<AdminSupportTicket | null>(null);
+  const [isSyncingFirebase, setIsSyncingFirebase] = useState(false);
+  const [isExportingAccounts, setIsExportingAccounts] = useState(false);
+  const [isImportingAccounts, setIsImportingAccounts] = useState(false);
+  const importFileInputRef = React.useRef<HTMLInputElement | null>(null);
   const [ticketReplyText, setTicketReplyText] = useState('');
   const [broadcastForm, setBroadcastForm] = useState({ title: '', message: '', target: 'all' });
   const [newDomainName, setNewDomainName] = useState('');
@@ -402,6 +410,68 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({ isOpen, onClos
       setFeedbackNotice({ type: 'success', message: `User deleted permanently.` });
     } catch (err: any) {
       setFeedbackNotice({ type: 'error', message: err.message || 'Failed to delete user' });
+    }
+  };
+
+  const handleSyncAllAccountsToFirebase = async () => {
+    setIsSyncingFirebase(true);
+    try {
+      const res = await syncAccountsToFirebase();
+      setFeedbackNotice({
+        type: 'success',
+        message: res.message || `Synced ${res.synced ?? 0} account(s) to Firebase Firestore.`
+      });
+      loadTabContent('users');
+    } catch (err: any) {
+      setFeedbackNotice({ type: 'error', message: err.message || 'Failed to sync accounts to Firebase' });
+    } finally {
+      setIsSyncingFirebase(false);
+    }
+  };
+
+  const handleExportAccountsJson = async () => {
+    setIsExportingAccounts(true);
+    try {
+      const data = await exportAccountsBackup();
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `goldmailer-accounts-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      setFeedbackNotice({ type: 'success', message: `Exported ${data.count} account(s) to JSON backup.` });
+    } catch (err: any) {
+      setFeedbackNotice({ type: 'error', message: err.message || 'Failed to export accounts' });
+    } finally {
+      setIsExportingAccounts(false);
+    }
+  };
+
+  const handleImportAccountsFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setIsImportingAccounts(true);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const accounts = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.accounts) ? parsed.accounts : []);
+      if (accounts.length === 0) {
+        throw new Error('No accounts found in JSON file. Expected an array or { accounts: [...] }.');
+      }
+      const res = await importAccountsBackup(accounts);
+      setFeedbackNotice({
+        type: 'success',
+        message: res.message || `Imported ${res.imported ?? accounts.length} account(s) and synced to Firebase.`
+      });
+      loadTabContent('users');
+    } catch (err: any) {
+      setFeedbackNotice({ type: 'error', message: err.message || 'Failed to import accounts JSON' });
+    } finally {
+      setIsImportingAccounts(false);
+      if (importFileInputRef.current) importFileInputRef.current.value = '';
     }
   };
 
@@ -1402,6 +1472,55 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({ isOpen, onClos
           {/* 2. USER MANAGEMENT */}
           {activeTab === 'users' && (
             <div className="space-y-4">
+              {/* Firebase Account Sync & Backup Bar */}
+              <div className="p-4 rounded-2xl bg-zinc-900/90 border border-[#FF6A00]/25 flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-0.5 min-w-0">
+                  <div className="flex items-center gap-2 text-xs font-bold text-white">
+                    <Database className="w-4 h-4 text-[#FF8C42]" />
+                    <span>Firebase Firestore Account Sync</span>
+                  </div>
+                  <p className="text-[11px] text-zinc-400">
+                    Sync all existing accounts (server + saved browser accounts) into Firebase Firestore, or export/import a JSON backup before redeploying on Vercel.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    ref={importFileInputRef}
+                    type="file"
+                    accept="application/json,.json"
+                    onChange={handleImportAccountsFile}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleSyncAllAccountsToFirebase}
+                    disabled={isSyncingFirebase}
+                    className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-[#FF6A00] to-[#FF8C42] text-white text-xs font-bold flex items-center gap-1.5 hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isSyncingFirebase ? 'animate-spin' : ''}`} />
+                    <span>{isSyncingFirebase ? 'Syncing...' : 'Sync All Accounts to Firebase'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleExportAccountsJson}
+                    disabled={isExportingAccounts}
+                    className="px-3 py-1.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-zinc-200 text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>{isExportingAccounts ? 'Exporting...' : 'Export Backup (JSON)'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => importFileInputRef.current?.click()}
+                    disabled={isImportingAccounts}
+                    className="px-3 py-1.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-zinc-200 text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>{isImportingAccounts ? 'Importing...' : 'Import Accounts (JSON)'}</span>
+                  </button>
+                </div>
+              </div>
+
               <div className="p-4 rounded-2xl bg-zinc-900/80 border border-zinc-800 overflow-x-auto">
                 <table className="w-full text-left text-xs text-zinc-300">
                   <thead className="border-b border-zinc-800 text-[11px] uppercase tracking-wider text-zinc-500">

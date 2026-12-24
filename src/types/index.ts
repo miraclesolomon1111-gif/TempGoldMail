@@ -44,7 +44,7 @@ export interface EmailMessage {
   userId?: string;
   folder?: MailFolder;
   category?: 'primary' | 'promotions' | 'social' | 'updates';
-  status?: 'inbox' | 'trash' | 'deleted' | 'sent' | 'draft' | 'spam';
+  status?: 'inbox' | 'trash' | 'deleted' | 'sent' | 'draft' | 'spam' | 'scheduled' | 'outbox';
   trashed_at?: string;
   scheduled_for?: string;
   avatar_color?: string;

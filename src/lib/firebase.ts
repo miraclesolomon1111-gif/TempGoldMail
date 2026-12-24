@@ -106,7 +106,7 @@ if (typeof window !== "undefined") {
   }).catch(() => {});
 }
 
-// Normalizer: ensure username or partial email maps to valid @goldmailer.xyz
+// Normalizer: preserve full external/Gmail addresses; map bare usernames to @goldmailer.xyz
 export function normalizeGoldEmail(input: string): string {
   const clean = input.trim().toLowerCase();
   if (!clean) return "";
@@ -117,6 +117,101 @@ export function normalizeGoldEmail(input: string): string {
 // Normalizer: extract username from email
 export function getUsernameFromEmail(email: string): string {
   return email.replace(/@.*$/, "").trim().toLowerCase();
+}
+
+// Deterministic email category classifier so Primary / Promotions / Social / Updates filter accurately
+export function classifyEmailCategory(email: {
+  from?: string;
+  sender?: string;
+  subject?: string;
+  body_text?: string;
+  body?: string;
+  folder?: string;
+  category?: string;
+}): 'primary' | 'promotions' | 'social' | 'updates' {
+  const existingFolder = (email.folder || '').toLowerCase();
+  if (existingFolder === 'promotions' || existingFolder === 'social' || existingFolder === 'updates') {
+    return existingFolder as 'promotions' | 'social' | 'updates';
+  }
+  const existingCat = (email.category || '').toLowerCase();
+  if (existingCat === 'promotions' || existingCat === 'social' || existingCat === 'updates') {
+    return existingCat as 'promotions' | 'social' | 'updates';
+  }
+
+  const from = (email.from || email.sender || '').toLowerCase();
+  const subject = (email.subject || '').toLowerCase();
+  const body = (email.body_text || email.body || '').slice(0, 1500).toLowerCase();
+  const text = `${from} ${subject}`;
+
+  // Social networks & community notifications
+  if (
+    /@(facebookmail|facebook|instagram|twitter|x\.com|linkedin|tiktok|reddit|pinterest|discord|snapchat|youtube|medium|quora|slack|telegram|whatsapp)\./i.test(from) ||
+    /(friend request|started following|mentioned you|liked your|commented on|new follower|connection request|invited you to join)/i.test(text)
+  ) {
+    return 'social';
+  }
+
+  // Promotions / marketing / deals
+  if (
+    /(unsubscribe|% off|flash sale|limited time|special offer|exclusive deal|promo code|coupon|discount|clearance|black friday|cyber monday|shop now|buy now|newsletter|weekly digest|free shipping)/i.test(`${text} ${body.slice(0, 600)}`) ||
+    /^(deals?|offers?|promo|marketing|newsletter|sales?|shop|store)@/i.test(from)
+  ) {
+    return 'promotions';
+  }
+
+  // Updates / receipts / security / verification / billing
+  if (
+    /(verification code|one-time password|\botp\b|security alert|new sign-in|password reset|receipt|invoice|order confirmation|shipping confirmation|tracking number|statement|billing|payment received|account update|subscription|confirm your email)/i.test(text) ||
+    /^(noreply|no-reply|donotreply|notifications?|alerts?|billing|receipts?|orders?|security|verify|support|updates?)@/i.test(from)
+  ) {
+    return 'updates';
+  }
+
+  return 'primary';
+}
+
+/**
+ * Sync any existing account record directly to Firestore users/{uid}
+ */
+export async function syncAccountToFirestore(account: Partial<UserProfile> & { id: string; email: string }): Promise<void> {
+  const cleanEmail = account.email.trim().toLowerCase();
+  const cleanUsername = (account.username || getUsernameFromEmail(cleanEmail)).trim().toLowerCase();
+  const docId = account.id || `usr_${cleanUsername}`;
+  const isAdmin = cleanEmail === 'miracle@goldmailer.xyz';
+  const payload = {
+    id: docId,
+    email: cleanEmail,
+    username: cleanUsername,
+    name: account.name || `${account.first_name || ''} ${account.last_name || ''}`.trim() || cleanUsername,
+    first_name: account.first_name || '',
+    last_name: account.last_name || '',
+    dob: account.dob || '',
+    gender: account.gender || 'Prefer not to say',
+    phone: account.phone || '',
+    recovery_phone: account.recovery_phone || account.phone || '',
+    backup_email: account.backup_email || account.recovery_email || '',
+    country: account.country || '',
+    role: isAdmin ? 'admin' : 'user',
+    plan: account.plan || 'free',
+    plan_status: account.plan_status || 'active',
+    is_banned: Boolean(account.is_banned),
+    two_factor_enabled: Boolean(account.two_factor_enabled),
+    storage_used_bytes: account.storage_used_bytes || 0,
+    storage_limit_bytes: account.storage_limit_bytes || 15 * 1024 * 1024 * 1024,
+    forwarding_enabled: Boolean(account.forwarding_enabled || account.forwarding?.enabled),
+    forwarding_email: account.forwarding_email || account.forwarding?.forwardTo || '',
+    forwarding_action: account.forwarding_action || 'keep',
+    forwarding_addresses: account.forwarding_addresses || [],
+    forwarding: account.forwarding || {
+      enabled: Boolean(account.forwarding_enabled),
+      forwardTo: account.forwarding_email || '',
+      keepCopy: true
+    },
+    created_at: account.created_at || new Date().toISOString(),
+    synced_at: new Date().toISOString()
+  };
+
+  await setDoc(doc(db, "users", docId), payload, { merge: true });
 }
 
 /**
@@ -170,41 +265,8 @@ export async function firebaseRegister(data: {
     }
   } as any;
 
-  // 3. Save to Firestore users/{uid}
+  // 3. Save to Firestore users/{uid} (clean inbox — no hardcoded placeholder emails)
   await setDoc(doc(db, "users", uid), profile);
-
-  // 4. Create initial welcome email in Firestore collection 'emails'
-  try {
-    const welcomeId = `msg_welcome_${Date.now()}`;
-    await setDoc(doc(db, "emails", welcomeId), {
-      id: welcomeId,
-      userId: uid,
-      to: email,
-      recipient: email,
-      from: 'welcome@goldmailer.xyz',
-      sender: 'welcome@goldmailer.xyz',
-      sender_name: 'GoldMailer Team',
-      subject: 'Welcome to your permanent GoldMailer account!',
-      body: `<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; background: #ffffff; color: #18181b; border-radius: 12px; border: 1px solid #e4e4e7;">
-        <h2 style="color: #FF6A00; margin-top: 0;">Welcome to GoldMailer! 🚀</h2>
-        <p>Your permanent email address <strong>${email}</strong> has been created with <strong>15GB</strong> of secure cloud storage.</p>
-        <p>Your account is powered by Firebase real-time persistence. Enjoy instant message delivery, Gmail-style auto-forwarding, and privacy protection.</p>
-        <hr style="border: 0; border-top: 1px solid #e4e4e7; margin: 20px 0;" />
-        <p style="font-size: 12px; color: #71717a;">GoldMailer Security &amp; Communications Platform · goldmailer.xyz</p>
-      </div>`,
-      date: new Date().toISOString(),
-      received_at: new Date().toISOString(),
-      read: false,
-      is_read: false,
-      starred: false,
-      is_starred: false,
-      folder: 'primary',
-      category: 'primary',
-      status: 'inbox'
-    });
-  } catch (err) {
-    console.warn("Failed to create welcome email in Firestore:", err);
-  }
 
   return { user: profile, firebaseUser: fbUser };
 }
@@ -611,52 +673,91 @@ export async function sendEmailToFirestore(payload: {
 }
 
 /**
- * Update an email document in Firestore (read, starred, folder, etc.)
+ * Update an email document in Firestore (read, starred, folder, category, status)
  */
 export async function updateEmailInFirestore(emailId: string, updates: Partial<EmailMessage>): Promise<void> {
-  const firestoreUpdates: any = {};
-  if (updates.is_read !== undefined) {
-    firestoreUpdates.read = updates.is_read;
-    firestoreUpdates.is_read = updates.is_read;
+  if (!emailId) return;
+  const firestoreUpdates: Record<string, any> = {};
+  const readVal = updates.is_read !== undefined ? updates.is_read : updates.read;
+  if (readVal !== undefined) {
+    firestoreUpdates.read = Boolean(readVal);
+    firestoreUpdates.is_read = Boolean(readVal);
   }
-  if (updates.is_starred !== undefined) {
-    firestoreUpdates.starred = updates.is_starred;
-    firestoreUpdates.is_starred = updates.is_starred;
+  const starredVal = updates.is_starred !== undefined ? updates.is_starred : updates.starred;
+  if (starredVal !== undefined) {
+    firestoreUpdates.starred = Boolean(starredVal);
+    firestoreUpdates.is_starred = Boolean(starredVal);
+  }
+  if (updates.category !== undefined) {
+    firestoreUpdates.category = updates.category;
   }
   if (updates.folder !== undefined) {
     firestoreUpdates.folder = updates.folder;
     if (updates.folder === 'trash') {
       firestoreUpdates.status = 'trash';
       firestoreUpdates.trashed_at = new Date().toISOString();
+    } else if (updates.folder === 'spam') {
+      firestoreUpdates.status = 'spam';
+      firestoreUpdates.trashed_at = null;
+    } else if (updates.folder === 'sent' || updates.folder === 'outbox') {
+      firestoreUpdates.status = 'sent';
+      firestoreUpdates.trashed_at = null;
+    } else if (updates.folder === 'drafts') {
+      firestoreUpdates.status = 'draft';
+      firestoreUpdates.trashed_at = null;
     } else {
-      firestoreUpdates.status = 'inbox';
+      firestoreUpdates.status = updates.status || 'inbox';
+      firestoreUpdates.trashed_at = null;
     }
+  } else if (updates.status !== undefined) {
+    firestoreUpdates.status = updates.status;
   }
 
-  try {
-    await setDoc(doc(db, "emails", emailId), firestoreUpdates, { merge: true });
-  } catch (err) {
-    console.warn("updateEmailInFirestore note:", err);
+  if (Object.keys(firestoreUpdates).length === 0) return;
+  firestoreUpdates.updated_at = new Date().toISOString();
+
+  await setDoc(doc(db, "emails", emailId), firestoreUpdates, { merge: true });
+}
+
+/**
+ * Permanently delete (with Firestore tombstone so it never resurrects) or move email to trash
+ */
+export async function deleteEmailInFirestore(emailId: string, permanent: boolean = false, messageId?: string): Promise<void> {
+  if (!emailId) return;
+  if (permanent) {
+    // Write lightweight tombstone first so sync / cold starts never resurrect this email
+    await setDoc(doc(db, "deleted_emails", emailId), {
+      id: emailId,
+      ...(messageId ? { messageId } : {}),
+      deleted_at: new Date().toISOString()
+    }, { merge: true });
+    await deleteDoc(doc(db, "emails", emailId));
+  } else {
+    await setDoc(doc(db, "emails", emailId), {
+      folder: 'trash',
+      status: 'trash',
+      trashed_at: new Date().toISOString(),
+      updated_at: new Date().toISOString()
+    }, { merge: true });
   }
 }
 
 /**
- * Permanently delete or move email to trash in Firestore
+ * Fetch permanently deleted email ID tombstones from Firestore
  */
-export async function deleteEmailInFirestore(emailId: string, permanent: boolean = false): Promise<void> {
+export async function fetchDeletedEmailTombstones(): Promise<Set<string>> {
+  const result = new Set<string>();
   try {
-    if (permanent) {
-      await deleteDoc(doc(db, "emails", emailId));
-    } else {
-      await setDoc(doc(db, "emails", emailId), {
-        folder: 'trash',
-        status: 'trash',
-        trashed_at: new Date().toISOString()
-      }, { merge: true });
-    }
+    const snap = await getDocs(collection(db, "deleted_emails"));
+    snap.forEach((docSnap) => {
+      result.add(docSnap.id);
+      const data = docSnap.data();
+      if (data?.messageId) result.add(String(data.messageId));
+    });
   } catch (err) {
-    console.warn("deleteEmailInFirestore note:", err);
+    console.warn("fetchDeletedEmailTombstones note:", err);
   }
+  return result;
 }
 
 /**
